@@ -232,7 +232,7 @@ struct MacBitsWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("3-Finger Layer Swipe")
                         .font(.headline)
-                    Text("Swipe 3 fingers left or right to glide the top layer aside and reveal what is behind it.")
+                    Text("Swipe 3 fingers right to push the top layer to the back, or left to pull the previous layer back on top.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -244,7 +244,7 @@ struct MacBitsWindowView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Side-by-side windows move together as one layer. Keep swiping further to scrub through deeper layers with snappy haptic detents, then lift on the one you want.")
+                Text("Side-by-side windows move together as one layer. Keep swiping in either direction to loop around the stack with haptic detents, then lift on the one you want.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

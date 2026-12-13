@@ -71,47 +71,123 @@ private func testLayerPartitioning() {
 }
 
 private func testLayerScrubMath() {
-    // 1. Continuous progress scales linearly across multiple layers and clamps at last layer.
-    let p0 = LayerScrubMath.continuousProgress(translationPoints: 0, direction: .right, layerCount: 4, stepPoints: 140)
-    let p1 = LayerScrubMath.continuousProgress(translationPoints: 140, direction: .right, layerCount: 4, stepPoints: 140)
-    let p25 = LayerScrubMath.continuousProgress(translationPoints: 350, direction: .right, layerCount: 4, stepPoints: 140)
-    let pMax = LayerScrubMath.continuousProgress(translationPoints: 900, direction: .right, layerCount: 4, stepPoints: 140)
-    let pWrongWay = LayerScrubMath.continuousProgress(translationPoints: -100, direction: .right, layerCount: 4, stepPoints: 140)
-    let pLeft = LayerScrubMath.continuousProgress(translationPoints: -280, direction: .left, layerCount: 4, stepPoints: 140)
+    // 1. Signed progress scales linearly in both directions and loops without clamping at layerCount - 1.
+    let p0 = LayerScrubMath.signedProgress(translationPoints: 0, layerCount: 4, stepPoints: 140)
+    let p1 = LayerScrubMath.signedProgress(translationPoints: 140, layerCount: 4, stepPoints: 140)
+    let p25 = LayerScrubMath.signedProgress(translationPoints: 350, layerCount: 4, stepPoints: 140)
+    let pWrapRight = LayerScrubMath.signedProgress(translationPoints: 700, layerCount: 4, stepPoints: 140)
+    let pLeft1 = LayerScrubMath.signedProgress(translationPoints: -140, layerCount: 4, stepPoints: 140)
+    let pWrapLeft = LayerScrubMath.signedProgress(translationPoints: -700, layerCount: 4, stepPoints: 140)
+    let pSingle = LayerScrubMath.signedProgress(translationPoints: 280, layerCount: 1, stepPoints: 140)
 
     check(abs(p0 - 0.0) < 0.001, "Zero drag should be progress 0")
-    check(abs(p1 - 1.0) < 0.001, "One step right should be progress 1.0")
-    check(abs(p25 - 2.5) < 0.001, "2.5 steps right should be progress 2.5")
-    check(abs(pMax - 3.0) < 0.001, "Progress must clamp at layerCount - 1")
-    check(abs(pWrongWay - 0.0) < 0.001, "Dragging backward past 0 must clamp to 0")
-    check(abs(pLeft - 2.0) < 0.001, "Two steps left should advance to progress 2.0")
+    check(abs(p1 - 1.0) < 0.001, "One step right should be progress +1.0")
+    check(abs(p25 - 2.5) < 0.001, "2.5 steps right should be progress +2.5")
+    check(abs(pWrapRight - 5.0) < 0.001, "Right drag past layerCount should keep advancing for carousel wrap")
+    check(abs(pLeft1 - (-1.0)) < 0.001, "One step left should be progress -1.0")
+    check(abs(pWrapLeft - (-5.0)) < 0.001, "Left drag past -layerCount should keep advancing for carousel wrap")
+    check(abs(pSingle - 0.0) < 0.001, "Single layer must always report progress 0")
 
-    // 2. Detent index rounds cleanly across boundaries.
+    // 1b. Modulo wrapping helper handles positive, negative, and full-cycle steps.
+    check(LayerScrubMath.wrappedIndex(0, layerCount: 4) == 0, "Wrap 0 mod 4 == 0")
+    check(LayerScrubMath.wrappedIndex(-1, layerCount: 4) == 3, "Wrap -1 mod 4 == 3 (pulls back layer to front)")
+    check(LayerScrubMath.wrappedIndex(5, layerCount: 4) == 1, "Wrap 5 mod 4 == 1")
+    check(LayerScrubMath.wrappedIndex(-5, layerCount: 4) == 3, "Wrap -5 mod 4 == 3")
+    check(LayerScrubMath.wrappedIndex(4, layerCount: 4) == 0, "Full forward loop wraps back to 0")
+    check(LayerScrubMath.wrappedIndex(-4, layerCount: 4) == 0, "Full backward loop wraps back to 0")
+
+    // 2. Detent index rounds cleanly across positive, negative, and wrapped boundaries.
     check(LayerScrubMath.detentIndex(for: 0.4, layerCount: 4) == 0, "0.4 should stay at detent 0")
-    check(LayerScrubMath.detentIndex(for: 0.6, layerCount: 4) == 1, "0.6 should snap to detent 1")
-    check(LayerScrubMath.detentIndex(for: 2.6, layerCount: 4) == 3, "2.6 should snap to detent 3")
+    check(LayerScrubMath.detentIndex(for: 0.6, layerCount: 4) == 1, "0.6 should snap to detent +1")
+    check(LayerScrubMath.detentIndex(for: -0.6, layerCount: 4) == -1, "-0.6 should snap to detent -1")
+    check(LayerScrubMath.detentIndex(for: 4.6, layerCount: 4) == 5, "4.6 should snap to wrapped detent +5")
+    check(LayerScrubMath.detentIndex(for: -4.6, layerCount: 4) == -5, "-4.6 should snap to wrapped detent -5")
 
-    // 3. Release target: short flick advances 1 layer, deep scrub lands on exact layer, backward flick snaps back.
+    // 3. Release target: symmetric forward/backward flicks, deep looping scrub, safe reversal snap-back, Stage 1 clamp.
     check(
-        LayerScrubMath.targetIndexOnRelease(progress: 0.35, velocityPointsPerSec: 450, direction: .right, layerCount: 4) == 1,
-        "Quick short flick right should advance to Layer 1"
+        LayerScrubMath.targetStepsOnRelease(progress: 0.35, velocityPointsPerSec: 450, layerCount: 4) == 1,
+        "Quick short flick right should advance +1"
     )
     check(
-        LayerScrubMath.targetIndexOnRelease(progress: 2.1, velocityPointsPerSec: 20, direction: .right, layerCount: 4) == 2,
-        "Stopping at progress 2.1 should land on Layer 2"
+        LayerScrubMath.targetStepsOnRelease(progress: 0.0, velocityPointsPerSec: 420, layerCount: 4) == 1,
+        "Immediate release right after lock with high flick velocity should commit +1"
     )
     check(
-        LayerScrubMath.targetIndexOnRelease(progress: 2.8, velocityPointsPerSec: 0, direction: .right, layerCount: 4) == 3,
-        "Stopping at progress 2.8 should land on Layer 3"
+        LayerScrubMath.targetStepsOnRelease(progress: 0.0, velocityPointsPerSec: -420, layerCount: 4) == -1,
+        "Immediate release left after lock with high flick velocity should commit -1"
     )
     check(
-        LayerScrubMath.targetIndexOnRelease(progress: 1.7, velocityPointsPerSec: -400, direction: .right, layerCount: 4) == 1,
-        "Strong backward reversal flick at 1.7 should snap back to Layer 1"
+        LayerScrubMath.targetStepsOnRelease(progress: 0.09, velocityPointsPerSec: 320, layerCount: 4) == 1,
+        "Very short crisp flick right should still complete +1"
     )
     check(
-        LayerScrubMath.targetIndexOnRelease(progress: 0.25, velocityPointsPerSec: 30, direction: .right, layerCount: 4) == 0,
-        "Tiny slow drag should return to Layer 0"
+        LayerScrubMath.targetStepsOnRelease(progress: -0.35, velocityPointsPerSec: -450, layerCount: 4) == -1,
+        "Quick short flick left should pull back -1"
     )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -0.09, velocityPointsPerSec: -320, layerCount: 4) == -1,
+        "Very short crisp flick left should still complete -1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 2.1, velocityPointsPerSec: 20, layerCount: 4) == 2,
+        "Stopping at progress +2.1 should land on +2"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -2.1, velocityPointsPerSec: -20, layerCount: 4) == -2,
+        "Stopping at progress -2.1 should land on -2"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 4.1, velocityPointsPerSec: 0, layerCount: 4) == 4,
+        "Looping right past layerCount should land on +4"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -4.1, velocityPointsPerSec: 0, layerCount: 4) == -4,
+        "Looping left past -layerCount should land on -4"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 1.7, velocityPointsPerSec: -400, layerCount: 4) == 1,
+        "Strong left reversal flick at +1.7 should snap back to +1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 0.3, velocityPointsPerSec: -400, layerCount: 4) == 0,
+        "Strong left reversal flick at +0.3 should cancel cleanly to 0 without overshooting to -1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -1.7, velocityPointsPerSec: 400, layerCount: 4) == -1,
+        "Strong right reversal flick at -1.7 should snap back to -1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -0.3, velocityPointsPerSec: 400, layerCount: 4) == 0,
+        "Strong right reversal flick at -0.3 should cancel cleanly to 0 without overshooting to +1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 0.25, velocityPointsPerSec: 30, layerCount: 4) == 0,
+        "Tiny slow drag right should return to 0"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -0.25, velocityPointsPerSec: -30, layerCount: 4) == 0,
+        "Tiny slow drag left should return to 0"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: 0.9, velocityPointsPerSec: 900, layerCount: 4, maxStepMagnitude: 1) == 1,
+        "Stage 1 clamp should cap forward flick at +1"
+    )
+    check(
+        LayerScrubMath.targetStepsOnRelease(progress: -0.9, velocityPointsPerSec: -900, layerCount: 4, maxStepMagnitude: 1) == -1,
+        "Stage 1 clamp should cap backward flick at -1"
+    )
+
+    // 3b. Carousel toggle round-trip: right (+1) then left (-1) restores the exact original top layer.
+    let stack = WindowLayerEngine.partitionIntoLayers([
+        win(1, "A", 0, 0, 500, 500),
+        win(2, "B", 100, 0, 500, 500),
+        win(3, "C", 200, 0, 500, 500),
+        win(4, "D", 300, 0, 500, 500),
+    ])
+    let afterRight = WindowLayerEngine.rotated(stack, by: 1)
+    let afterLeftBack = WindowLayerEngine.rotated(afterRight, by: -1)
+    check(afterRight.map(\.windowIDs) == [[2], [3], [4], [1]], "Swiping right 1 should put A at the back and reveal B")
+    check(afterLeftBack.map(\.windowIDs) == [[1], [2], [3], [4]], "Swiping left 1 should immediately pull A back to the front")
 
     // 4. Magnetic detent curve endpoints & midpoint.
     check(abs(LayerScrubMath.detentEasedFraction(0.0) - 0.0) < 0.001, "Detent curve at 0 must be 0")
@@ -133,6 +209,14 @@ private func testLayerScrubMath() {
     check(abs(cardBeforeSwap.opacity - cardAtSwap.opacity) < 0.01 && cardAtSwap.opacity < 0.5, "Card opacity must dip continuously across Z-swap")
     check(abs(cardEnd.translationX) < 0.001 && abs(cardEnd.scale - 1.0) < 0.001 && abs(cardEnd.opacity - 1.0) < 0.001 && cardEnd.isBehindStack, "Card must finish neatly at rest behind stack with full opacity")
     check(abs(cardLeftPeak.translationX + cardAtSwap.translationX) < 0.001, "Card deck peak must be symmetric for left vs right")
+
+    // 6. Pull-in pose (left swipe): enters from right in front, solid by midpoint, lands cleanly at origin.
+    let pullStart = LayerScrubMath.pullInPose(eased: 0.0)
+    let pullMid = LayerScrubMath.pullInPose(eased: 0.5)
+    let pullEnd = LayerScrubMath.pullInPose(eased: 1.0)
+    check(pullStart.translationX > 0 && abs(pullStart.opacity) < 0.001 && !pullStart.isBehindStack, "Pull-in starts off to the right at 0 opacity in front")
+    check(pullMid.translationX > 0 && pullMid.translationX < pullStart.translationX && abs(pullMid.opacity - 1.0) < 0.001, "Pull-in reaches full opacity by midpoint while gliding left")
+    check(abs(pullEnd.translationX) < 0.001 && abs(pullEnd.scale - 1.0) < 0.001 && abs(pullEnd.opacity - 1.0) < 0.001 && !pullEnd.isBehindStack, "Pull-in finishes at x=0, scale=1, opacity=1 in front")
 }
 
 private func threeFingers(_ x: Double, _ y: Double) -> [TouchSample] {
@@ -212,6 +296,12 @@ private func testThreeFingerRecognizer() {
         check(false, "Expected .ended when lifting one finger mid-swipe, got \(String(describing: lifted))")
     }
 
+    // 3c. Rapid consecutive 3-finger swipes (3 -> 2 -> 3 without lifting all fingers to 0) must recognize the second swipe.
+    let rapidTouchDown = liftRec.process(touches: threeFingers(0.55, 0.50), timestamp: 0.06)
+    check(rapidTouchDown == .touchedDown, "Re-landing 3rd finger right after lift must arm next swipe; got \(String(describing: rapidTouchDown))")
+    let rapidSecondBegan = liftRec.process(touches: threeFingers(0.48, 0.50), timestamp: 0.085)
+    check(rapidSecondBegan == .began(direction: .left, normalizedDeltaX: 0), "Second rapid swipe after 3->2->3 transition must begin cleanly; got \(String(describing: rapidSecondBegan))")
+
     // 4. Commit and rubber-band math.
     check(
         HorizontalThreeFingerRecognizer.shouldCommit(translationPoints: 140, velocityPointsPerSec: 100, initialDirection: .right),
@@ -255,6 +345,31 @@ private func testThreeFingerRecognizer() {
     check(gateRec.isTracking, "Horizontally locked swipe must activate gesture gate")
     _ = gateRec.process(touches: [], timestamp: 0.04)
     check(!gateRec.isTracking, "Releasing fingers must release gesture gate immediately")
+
+    // 6b. Very fast horizontal flick lifting before minHoldDuration emits .quickFlick instead of .cancelled.
+    var quickRightRec = HorizontalThreeFingerRecognizer()
+    _ = quickRightRec.process(touches: threeFingers(0.40, 0.50), timestamp: 0.000)
+    _ = quickRightRec.process(touches: threeFingers(0.46, 0.50), timestamp: 0.010)
+    let quickRightEnd = quickRightRec.process(touches: [], timestamp: 0.014)
+    check(quickRightEnd == .quickFlick(direction: .right), "Fast right flick lifting before minHoldDuration should emit .quickFlick(.right); got \(String(describing: quickRightEnd))")
+
+    var quickLeftRec = HorizontalThreeFingerRecognizer()
+    _ = quickLeftRec.process(touches: threeFingers(0.55, 0.50), timestamp: 0.000)
+    _ = quickLeftRec.process(touches: threeFingers(0.49, 0.50), timestamp: 0.010)
+    let quickLeftEnd = quickLeftRec.process(touches: Array(threeFingers(0.49, 0.50).prefix(2)), timestamp: 0.014)
+    check(quickLeftEnd == .quickFlick(direction: .left), "Fast left flick dropping to 2 fingers before minHoldDuration should emit .quickFlick(.left); got \(String(describing: quickLeftEnd))")
+
+    // 6c. Quick flick lifting right after .began preserves non-zero velocity in .ended.
+    var postLockRec = HorizontalThreeFingerRecognizer()
+    _ = postLockRec.process(touches: threeFingers(0.40, 0.50), timestamp: 0.000)
+    let postLockBegan = postLockRec.process(touches: threeFingers(0.46, 0.50), timestamp: 0.020)
+    check(postLockBegan == .began(direction: .right, normalizedDeltaX: 0), "Expected .began on lock")
+    let postLockEnd = postLockRec.process(touches: [], timestamp: 0.024)
+    if case .ended(let dx, let vx) = postLockEnd {
+        check(abs(dx) < 0.001 && vx > 1.0, "Lift right after lock must preserve pre-lock flick velocity; got dx=\(dx), vx=\(vx)")
+    } else {
+        check(false, "Expected .ended on lift right after lock; got \(String(describing: postLockEnd))")
+    }
 
     // 7. MultitouchSupport ABI stride check.
     check(MemoryLayout<MTTouch>.stride == 96, "MTTouch stride must match macOS MultitouchSupport ABI (96 bytes)")

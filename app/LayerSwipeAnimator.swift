@@ -34,6 +34,12 @@ final class LayerSwipeAnimator {
         let frontLayer: CapturedLayerSnapshot
     }
 
+    private struct Stage1LeftScene: @unchecked Sendable {
+        let displayID: CGDirectDisplayID
+        let backWindowIDs: [CGWindowID]
+        let backLayer: CapturedLayerSnapshot
+    }
+
     private struct Stage2Scene: @unchecked Sendable {
         let displayID: CGDirectDisplayID
         let layerWindowIDs: [[CGWindowID]]
@@ -45,9 +51,11 @@ final class LayerSwipeAnimator {
         let id = UUID()
         let displayID: CGDirectDisplayID
         let layerWindowIDs: [[CGWindowID]]
-        var stage1: Stage1Scene?
+        var stage1Right: Stage1Scene?
+        var stage1Left: Stage1LeftScene?
         var stage2: Stage2Scene?
-        var stage1Task: Task<(Stage1Scene, SCShareableContent)?, Never>?
+        var stage1RightTask: Task<(Stage1Scene, SCShareableContent)?, Never>?
+        var stage1LeftTask: Task<(Stage1LeftScene, SCShareableContent)?, Never>?
         var stage2Task: Task<Stage2Scene?, Never>?
 
         init(displayID: CGDirectDisplayID, layerWindowIDs: [[CGWindowID]]) {
@@ -56,7 +64,8 @@ final class LayerSwipeAnimator {
         }
 
         func cancel() {
-            stage1Task?.cancel()
+            stage1RightTask?.cancel()
+            stage1LeftTask?.cancel()
             stage2Task?.cancel()
         }
     }
@@ -65,7 +74,6 @@ final class LayerSwipeAnimator {
         let id: UUID
         let screen: NSScreen
         let displayID: CGDirectDisplayID
-        let direction: SwipeDirection
         let layers: [WindowLayer]
 
         var isStage1Ready: Bool = false
@@ -92,9 +100,14 @@ final class LayerSwipeAnimator {
     private var overlayWindow: PassiveOverlayWindow?
     private var backdropLayer: CALayer?
     private var layerContainers: [CALayer] = []
+    private var stage1BackContainer: CALayer?
+
+    var onIdle: (@MainActor () -> Void)?
 
     var isBusy: Bool {
-        active?.isFinishing == true || isReorderingWindows
+        if isReorderingWindows { return true }
+        if let current = active, current.isFinishing, !current.reorderDone { return true }
+        return false
     }
 
     deinit {
@@ -135,22 +148,47 @@ final class LayerSwipeAnimator {
         let screenSize = screen.frame.size
         let stateID = state.id
 
-        state.stage1Task = Task<(Stage1Scene, SCShareableContent)?, Never> { [weak self] in
-            let result = await Self.captureStage1(
+        // Fetch SCShareableContent once, then launch minimal direction-specific Stage 1 captures in parallel:
+        // Left Stage 1 = backLayer only (1 image, fastest); Right Stage 1 = displayMinusFront + frontLayer (2 images).
+        let contentTask = Task<SCShareableContent?, Never> {
+            try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+
+        state.stage1LeftTask = Task<(Stage1LeftScene, SCShareableContent)?, Never> { [weak self] in
+            guard let content = await contentTask.value, !Task.isCancelled else { return nil }
+            let result = await Self.captureStage1Left(
+                content: content,
+                displayID: displayID,
+                backWindowIDs: allWindowIDs[allWindowIDs.count - 1],
+                backingScale: scale
+            )
+            guard let self, let sceneLeft = result, !Task.isCancelled else { return nil }
+            if self.prewarm?.id == stateID {
+                state.stage1Left = sceneLeft
+            }
+            return (sceneLeft, content)
+        }
+
+        state.stage1RightTask = Task<(Stage1Scene, SCShareableContent)?, Never> { [weak self] in
+            guard let content = await contentTask.value, !Task.isCancelled else { return nil }
+            let result = await Self.captureStage1Right(
+                content: content,
                 displayID: displayID,
                 screenSize: screenSize,
                 frontWindowIDs: allWindowIDs[0],
                 backingScale: scale
             )
-            guard let self, let (scene1, content) = result, !Task.isCancelled else { return nil }
+            guard let self, let sceneRight = result, !Task.isCancelled else { return nil }
             if self.prewarm?.id == stateID {
-                state.stage1 = scene1
+                state.stage1Right = sceneRight
                 state.stage2Task = Task<Stage2Scene?, Never> { [weak self] in
+                    let preCapturedBack = await state.stage1LeftTask?.value?.0.backLayer
                     let scene2 = await Self.captureStage2(
                         content: content,
                         displayID: displayID,
                         screenSize: screenSize,
-                        stage1: scene1,
+                        frontLayer: sceneRight.frontLayer,
+                        backLayer: preCapturedBack,
                         allLayerWindowIDs: allWindowIDs,
                         backingScale: scale
                     )
@@ -160,7 +198,7 @@ final class LayerSwipeAnimator {
                     return scene2
                 }
             }
-            return (scene1, content)
+            return (sceneRight, content)
         }
 
         prewarm = state
@@ -182,22 +220,21 @@ final class LayerSwipeAnimator {
         active = nil
         tearDownOverlay()
 
-        let progress = LayerScrubMath.continuousProgress(
+        let progress = LayerScrubMath.signedProgress(
             translationPoints: endState.translationX,
-            direction: current.direction,
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
-        let target = LayerScrubMath.targetIndexOnRelease(
+        let targetSteps = LayerScrubMath.targetStepsOnRelease(
             progress: progress,
             velocityPointsPerSec: endState.velocityX,
-            direction: current.direction,
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
-        if target > 0 {
+        let effectiveRotation = LayerScrubMath.wrappedIndex(targetSteps, layerCount: current.layers.count)
+        if effectiveRotation > 0 {
             isReorderingWindows = true
-            WindowRaiser.rotateFrontLayersToBack(count: target, in: current.layers) { [weak self] in
+            WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: current.layers) { [weak self] in
                 self?.isReorderingWindows = false
             }
         }
@@ -218,7 +255,7 @@ final class LayerSwipeAnimator {
     func beginScrub(
         screen: NSScreen,
         displayID: CGDirectDisplayID,
-        direction: SwipeDirection,
+        initialDirection: SwipeDirection = .right,
         layers: [WindowLayer],
         useLiveAnimation: Bool
     ) {
@@ -244,7 +281,6 @@ final class LayerSwipeAnimator {
             id: sessionID,
             screen: screen,
             displayID: displayID,
-            direction: direction,
             layers: layers
         )
 
@@ -266,73 +302,160 @@ final class LayerSwipeAnimator {
             return
         }
 
-        // Fast path 2: Stage 1 already finished during prewarm; mount now (0ms lag) and await Stage 2 upgrade.
-        if matchesPrewarm, let readyStage1 = savedPrewarm?.stage1 {
-            mountStage1Scene(screen: screen, scene: readyStage1)
+        let scale = screen.backingScaleFactor
+        let screenSize = screen.frame.size
+
+        // Fast path 2: Direction-specific Stage 1 already finished during prewarm (0ms lag).
+        if initialDirection == .left, matchesPrewarm, let readyLeft = savedPrewarm?.stage1Left {
+            mountStage1LeftScene(screen: screen, scene: readyLeft)
+            if let existingStage2Task = savedPrewarm?.stage2Task {
+                adoptStage2Upgrade(sessionID: sessionID, task: existingStage2Task)
+            } else if let rightTask = savedPrewarm?.stage1RightTask {
+                let upgradeTask = Task<Stage2Scene?, Never> {
+                    guard let (sceneRight, content) = await rightTask.value else { return nil }
+                    return await Self.captureStage2(
+                        content: content,
+                        displayID: displayID,
+                        screenSize: screenSize,
+                        frontLayer: sceneRight.frontLayer,
+                        backLayer: readyLeft.backLayer,
+                        allLayerWindowIDs: allWindowIDs,
+                        backingScale: scale
+                    )
+                }
+                adoptStage2Upgrade(sessionID: sessionID, task: upgradeTask)
+            }
+            return
+        }
+
+        if initialDirection == .right, matchesPrewarm, let readyRight = savedPrewarm?.stage1Right {
+            mountStage1RightScene(screen: screen, scene: readyRight)
             if let existingStage2Task = savedPrewarm?.stage2Task {
                 adoptStage2Upgrade(sessionID: sessionID, task: existingStage2Task)
             }
             return
         }
 
-        // Fast path 3: Stage 1 is still in flight (or needs fresh capture).
-        let adoptedStage1Task = matchesPrewarm ? savedPrewarm?.stage1Task : nil
-        let scale = screen.backingScaleFactor
-        let screenSize = screen.frame.size
+        // Fast path 3: Await ONLY the minimal Stage 1 capture needed for initialDirection.
+        let adoptedLeftTask = matchesPrewarm ? savedPrewarm?.stage1LeftTask : nil
+        let adoptedRightTask = matchesPrewarm ? savedPrewarm?.stage1RightTask : nil
 
         stage1Task = Task { [weak self] in
-            let result: (Stage1Scene, SCShareableContent)?
-            if let existing = adoptedStage1Task {
-                result = await existing.value
-            } else {
-                result = await Self.captureStage1(
-                    displayID: displayID,
-                    screenSize: screenSize,
-                    frontWindowIDs: allWindowIDs[0],
-                    backingScale: scale
-                )
-            }
-
-            guard let self, let current = self.active, current.id == sessionID else { return }
-            self.stage1Task = nil
-
-            guard let (scene1, content) = result else {
-                if let endState = current.pendingEnd {
-                    self.finishFallback(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
-                    self.active = nil
-                }
-                return
-            }
-
-            self.mountStage1Scene(screen: current.screen, scene: scene1)
-
-            // If user already lifted fingers for a fast flick, finish right away with Stage 1.
-            if let endState = self.active?.pendingEnd {
-                self.completeScrub(translationX: endState.translationX, velocityX: endState.velocityX)
-                return
-            }
-
-            if let latest = self.active {
-                self.animateCatchUp(to: latest.latestTranslationX)
-            }
-
-            // Launch or adopt Stage 2 background upgrade for multi-layer scrubbing.
-            let nextStage2Task: Task<Stage2Scene?, Never>
-            if let existingStage2 = savedPrewarm?.stage2Task, matchesPrewarm {
-                nextStage2Task = existingStage2
-            } else {
-                nextStage2Task = Task<Stage2Scene?, Never> {
-                    await Self.captureStage2(
-                        content: content,
+            if initialDirection == .left {
+                let result: (Stage1LeftScene, SCShareableContent)?
+                if let existing = adoptedLeftTask {
+                    result = await existing.value
+                } else {
+                    result = await Self.captureStage1LeftStandalone(
                         displayID: displayID,
-                        screenSize: screenSize,
-                        stage1: scene1,
-                        allLayerWindowIDs: allWindowIDs,
+                        backWindowIDs: allWindowIDs[allWindowIDs.count - 1],
                         backingScale: scale
                     )
                 }
+
+                guard let self, let current = self.active, current.id == sessionID else { return }
+                self.stage1Task = nil
+
+                guard let (sceneLeft, content) = result else {
+                    if let endState = current.pendingEnd {
+                        self.finishFallback(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
+                        self.active = nil
+                    }
+                    return
+                }
+
+                self.mountStage1LeftScene(screen: current.screen, scene: sceneLeft)
+
+                if let endState = self.active?.pendingEnd {
+                    // Flush frame 0 of the newly-ordered overlay window, then run the full smooth glide on the next tick.
+                    CATransaction.flush()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.active?.id == sessionID else { return }
+                        self.completeScrub(translationX: endState.translationX, velocityX: endState.velocityX)
+                    }
+                    return
+                }
+
+                if let latest = self.active {
+                    self.animateCatchUp(to: latest.latestTranslationX)
+                }
+
+                let nextStage2Task: Task<Stage2Scene?, Never>
+                if let existingStage2 = savedPrewarm?.stage2Task, matchesPrewarm {
+                    nextStage2Task = existingStage2
+                } else {
+                    nextStage2Task = Task<Stage2Scene?, Never> {
+                        await Self.captureStage2(
+                            content: content,
+                            displayID: displayID,
+                            screenSize: screenSize,
+                            frontLayer: nil,
+                            backLayer: sceneLeft.backLayer,
+                            allLayerWindowIDs: allWindowIDs,
+                            backingScale: scale
+                        )
+                    }
+                }
+                self.adoptStage2Upgrade(sessionID: sessionID, task: nextStage2Task)
+            } else {
+                let result: (Stage1Scene, SCShareableContent)?
+                if let existing = adoptedRightTask {
+                    result = await existing.value
+                } else {
+                    result = await Self.captureStage1RightStandalone(
+                        displayID: displayID,
+                        screenSize: screenSize,
+                        frontWindowIDs: allWindowIDs[0],
+                        backingScale: scale
+                    )
+                }
+
+                guard let self, let current = self.active, current.id == sessionID else { return }
+                self.stage1Task = nil
+
+                guard let (sceneRight, content) = result else {
+                    if let endState = current.pendingEnd {
+                        self.finishFallback(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
+                        self.active = nil
+                    }
+                    return
+                }
+
+                self.mountStage1RightScene(screen: current.screen, scene: sceneRight)
+
+                if let endState = self.active?.pendingEnd {
+                    // Flush frame 0 of the newly-ordered overlay window, then run the full smooth glide on the next tick.
+                    CATransaction.flush()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.active?.id == sessionID else { return }
+                        self.completeScrub(translationX: endState.translationX, velocityX: endState.velocityX)
+                    }
+                    return
+                }
+
+                if let latest = self.active {
+                    self.animateCatchUp(to: latest.latestTranslationX)
+                }
+
+                let nextStage2Task: Task<Stage2Scene?, Never>
+                if let existingStage2 = savedPrewarm?.stage2Task, matchesPrewarm {
+                    nextStage2Task = existingStage2
+                } else {
+                    nextStage2Task = Task<Stage2Scene?, Never> {
+                        let preCapturedBack = await adoptedLeftTask?.value?.0.backLayer
+                        return await Self.captureStage2(
+                            content: content,
+                            displayID: displayID,
+                            screenSize: screenSize,
+                            frontLayer: sceneRight.frontLayer,
+                            backLayer: preCapturedBack,
+                            allLayerWindowIDs: allWindowIDs,
+                            backingScale: scale
+                        )
+                    }
+                }
+                self.adoptStage2Upgrade(sessionID: sessionID, task: nextStage2Task)
             }
-            self.adoptStage2Upgrade(sessionID: sessionID, task: nextStage2Task)
         }
     }
 
@@ -350,7 +473,7 @@ final class LayerSwipeAnimator {
         active = current
 
         if current.isStage1Ready && CACurrentMediaTime() >= current.catchUpUntil {
-            applyScrubLayout(progress: progress, direction: current.direction)
+            applyScrubLayout(progress: progress)
         }
     }
 
@@ -382,7 +505,8 @@ final class LayerSwipeAnimator {
             return
         }
         if current.isFinishing { return }
-        animateSnapBackToOrigin()
+        let progress = clampedProgress(for: current, translationX: current.latestTranslationX)
+        animateSnapBackToOrigin(fromProgress: progress)
     }
 
     // MARK: - Overlay Mounting & Seamless Stage 1 -> Stage 2 Upgrade
@@ -403,10 +527,10 @@ final class LayerSwipeAnimator {
             current = self.active ?? current
             let newProgress = self.clampedProgress(for: current, translationX: current.latestTranslationX)
             if CACurrentMediaTime() >= current.catchUpUntil {
-                if newProgress - prevProgress > 0.06 {
+                if abs(newProgress - prevProgress) > 0.06 {
                     self.animateUpgradeCatchUp(from: prevProgress, to: newProgress)
                 } else {
-                    self.applyScrubLayout(progress: newProgress, direction: current.direction)
+                    self.applyScrubLayout(progress: newProgress)
                 }
             }
         }
@@ -452,7 +576,7 @@ final class LayerSwipeAnimator {
         return rootView.layer
     }
 
-    private func mountStage1Scene(screen: NSScreen, scene: Stage1Scene) {
+    private func mountStage1RightScene(screen: NSScreen, scene: Stage1Scene) {
         guard var current = active, let rootLayer = ensureOverlayWindow(screen: screen) else { return }
         let bounds = CGRect(origin: .zero, size: screen.frame.size)
         let scale = screen.backingScaleFactor
@@ -477,6 +601,38 @@ final class LayerSwipeAnimator {
         )
         rootLayer.addSublayer(frontContainer)
         layerContainers = [frontContainer]
+        stage1BackContainer = nil
+
+        CATransaction.commit()
+        overlayWindow?.orderFrontRegardless()
+
+        current.isStage1Ready = true
+        current.hasFullLayers = false
+        active = current
+    }
+
+    private func mountStage1LeftScene(screen: NSScreen, scene: Stage1LeftScene) {
+        guard var current = active, let rootLayer = ensureOverlayWindow(screen: screen) else { return }
+        let bounds = CGRect(origin: .zero, size: screen.frame.size)
+        let scale = screen.backingScaleFactor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        backdropLayer = nil
+        layerContainers = []
+
+        let backContainer = makeLayerContainer(
+            snapshot: scene.backLayer,
+            bounds: bounds,
+            scale: scale,
+            zPosition: 200
+        )
+        let hiddenPullPose = LayerScrubMath.pullInPose(eased: 0, glideDistance: Self.glideDistance)
+        backContainer.transform = makeTransform(tx: hiddenPullPose.translationX, scale: hiddenPullPose.scale)
+        backContainer.opacity = hiddenPullPose.opacity
+        rootLayer.addSublayer(backContainer)
+        stage1BackContainer = backContainer
 
         CATransaction.commit()
         overlayWindow?.orderFrontRegardless()
@@ -525,36 +681,84 @@ final class LayerSwipeAnimator {
         active = current
     }
 
-    /// Seamlessly swaps `DisplayMinusL0` behind `layerContainers[0]` for `[Wallpaper2x, L1..Ln-1]`
-    /// inside a single disabled-actions transaction (pixel-for-pixel identical at 1:1 scale).
+    /// Seamlessly upgrades either Stage 1 Right (`DisplayMinusL0 + L0`) or Stage 1 Left (`L_{n-1}` over live desktop)
+    /// into the full `[Wallpaper2x, L0..Ln-1]` scene inside a single disabled-actions transaction.
     private func upgradeToFullScene(screen: NSScreen, scene: Stage2Scene) {
         guard var current = active, !current.hasFullLayers,
-              let rootLayer = overlayWindow?.contentView?.layer,
-              let frontContainer = layerContainers.first else {
+              let rootLayer = overlayWindow?.contentView?.layer else {
             return
         }
 
         let bounds = CGRect(origin: .zero, size: screen.frame.size)
         let scale = screen.backingScaleFactor
+        let total = scene.layers.count
+        guard total >= 2 else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        backdropLayer?.contents = scene.wallpaper
-        let total = scene.layers.count
-        frontContainer.zPosition = CGFloat(2 * total)
+        if let bg = backdropLayer {
+            bg.contents = scene.wallpaper
+        } else {
+            let bg = CALayer()
+            bg.frame = bounds
+            bg.contentsScale = scale
+            bg.contentsGravity = .resize
+            bg.contents = scene.wallpaper
+            bg.zPosition = 0
+            rootLayer.insertSublayer(bg, at: 0)
+            backdropLayer = bg
+        }
+
+        let reusedFront = layerContainers.first
+        let reusedBack = stage1BackContainer
+        stage1BackContainer = nil
+
         var containers = Array<CALayer?>(repeating: nil, count: total)
-        containers[0] = frontContainer
-        // Insert L_{n-1} ... L_1 strictly back-to-front right beneath frontContainer.
-        for idx in stride(from: total - 1, through: 1, by: -1) {
+        let frontContainer: CALayer
+        if let existingFront = reusedFront {
+            existingFront.zPosition = CGFloat(2 * total)
+            frontContainer = existingFront
+        } else {
             let c = makeLayerContainer(
-                snapshot: scene.layers[idx],
+                snapshot: scene.layers[0],
                 bounds: bounds,
                 scale: scale,
-                zPosition: CGFloat(2 * total - idx)
+                zPosition: CGFloat(2 * total)
             )
-            rootLayer.insertSublayer(c, below: frontContainer)
-            containers[idx] = c
+            if let back = reusedBack {
+                rootLayer.insertSublayer(c, below: back)
+            } else {
+                rootLayer.addSublayer(c)
+            }
+            frontContainer = c
+        }
+        containers[0] = frontContainer
+
+        if let backContainer = reusedBack {
+            containers[total - 1] = backContainer
+        } else {
+            let backContainer = makeLayerContainer(
+                snapshot: scene.layers[total - 1],
+                bounds: bounds,
+                scale: scale,
+                zPosition: CGFloat(total + 1)
+            )
+            rootLayer.insertSublayer(backContainer, below: frontContainer)
+            containers[total - 1] = backContainer
+        }
+
+        if total >= 3 {
+            for idx in stride(from: total - 2, through: 1, by: -1) {
+                let c = makeLayerContainer(
+                    snapshot: scene.layers[idx],
+                    bounds: bounds,
+                    scale: scale,
+                    zPosition: CGFloat(2 * total - idx)
+                )
+                rootLayer.insertSublayer(c, below: frontContainer)
+                containers[idx] = c
+            }
         }
         layerContainers = containers.compactMap { $0 }
 
@@ -600,14 +804,13 @@ final class LayerSwipeAnimator {
     // MARK: - 120fps Pure-GPU Scrub Layout (Zero AX Calls)
 
     private func clampedProgress(for current: ActiveSession, translationX: CGFloat) -> CGFloat {
-        let raw = LayerScrubMath.continuousProgress(
+        let raw = LayerScrubMath.signedProgress(
             translationPoints: translationX,
-            direction: current.direction,
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
         if !current.hasFullLayers {
-            return min(0.99, raw)
+            return max(-0.99, min(0.99, raw))
         }
         return raw
     }
@@ -626,41 +829,88 @@ final class LayerSwipeAnimator {
         return (makeTransform(tx: tx, scale: scale), opacity)
     }
 
-    private func applyScrubLayout(progress: CGFloat, direction: SwipeDirection) {
-        guard !layerContainers.isEmpty else { return }
+    private func applyScrubLayout(progress: CGFloat) {
+        guard !layerContainers.isEmpty || stage1BackContainer != nil else { return }
 
         let total = layerContainers.count
-        let baseIndex = min(total - 1, max(0, Int(floor(progress))))
-        let localT = max(0, progress - CGFloat(baseIndex))
-        let eased = LayerScrubMath.detentEasedFraction(localT)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        if total == 1 {
-            // Stage 1 (only front layer separated): glide + fade until Stage 2 upgrades.
-            let pose = glidingPose(for: eased, direction: direction)
-            let front = layerContainers[0]
-            front.removeAllAnimations()
-            front.transform = pose.transform
-            front.opacity = pose.opacity
-        } else {
-            // Stage 2 (full card deck): layers slide out, drop behind the stack at the midpoint,
-            // and tuck smoothly into the back live while scrubbing.
-            let activeCard = LayerScrubMath.cardDeckPose(eased: eased, direction: direction)
+        if total < 2 {
+            // Stage 1: Right uses frontContainer over displayMinusFront; Left uses stage1BackContainer over live desktop.
+            let front = layerContainers.first
+            front?.removeAllAnimations()
+            stage1BackContainer?.removeAllAnimations()
+
+            if progress >= 0 {
+                if let front {
+                    let eased = LayerScrubMath.detentEasedFraction(min(1.0, progress))
+                    let pose = glidingPose(for: eased, direction: .right)
+                    front.transform = pose.transform
+                    front.opacity = pose.opacity
+                }
+                if let back = stage1BackContainer {
+                    let hidden = LayerScrubMath.pullInPose(eased: 0, glideDistance: Self.glideDistance)
+                    back.transform = makeTransform(tx: hidden.translationX, scale: hidden.scale)
+                    back.opacity = hidden.opacity
+                }
+            } else {
+                front?.transform = CATransform3DIdentity
+                front?.opacity = 1.0
+                if let back = stage1BackContainer {
+                    let eased = LayerScrubMath.detentEasedFraction(min(1.0, -progress))
+                    let pose = LayerScrubMath.pullInPose(eased: eased, glideDistance: Self.glideDistance)
+                    back.zPosition = 200
+                    back.transform = makeTransform(tx: pose.translationX, scale: pose.scale)
+                    back.opacity = pose.opacity
+                }
+            }
+        } else if progress >= 0 {
+            // Stage 2 forward (right swipe): looping card deck sending front layers to the back.
+            let step = Int(floor(progress))
+            let localT = progress - CGFloat(step)
+            let eased = LayerScrubMath.detentEasedFraction(localT)
+            let activeCard = LayerScrubMath.cardDeckPose(eased: eased, direction: .right)
+
             for (idx, container) in layerContainers.enumerated() {
                 container.removeAllAnimations()
-                if idx < baseIndex {
-                    container.zPosition = CGFloat(total - idx)
-                    container.transform = CATransform3DIdentity
-                    container.opacity = 1.0
-                } else if idx == baseIndex && progress < CGFloat(total - 1) {
-                    container.zPosition = activeCard.isBehindStack ? CGFloat(total - idx) : CGFloat(2 * total - idx)
+                let offset = LayerScrubMath.wrappedIndex(idx - step, layerCount: total)
+                if offset == 0 {
+                    container.zPosition = activeCard.isBehindStack ? CGFloat(total) : CGFloat(2 * total)
                     container.transform = makeTransform(tx: activeCard.translationX, scale: activeCard.scale)
                     container.opacity = activeCard.opacity
                 } else {
                     // Underlying layers stay razor-sharp 1:1 native 2x Retina in their exact real desktop positions.
-                    container.zPosition = CGFloat(2 * total - idx)
+                    container.zPosition = CGFloat(2 * total - offset)
+                    container.transform = CATransform3DIdentity
+                    container.opacity = 1.0
+                }
+            }
+        } else {
+            // Stage 2 backward (left swipe): looping carousel pulling back layers in from the right onto the front.
+            let negProgress = -progress
+            let completedSteps = Int(floor(negProgress))
+            let localT = negProgress - CGFloat(completedSteps)
+            let eased = LayerScrubMath.detentEasedFraction(localT)
+            let incomingPose = LayerScrubMath.pullInPose(eased: eased, glideDistance: Self.glideDistance)
+            let baseTop = LayerScrubMath.wrappedIndex(-completedSteps, layerCount: total)
+
+            for (idx, container) in layerContainers.enumerated() {
+                container.removeAllAnimations()
+                let offset = LayerScrubMath.wrappedIndex(idx - baseTop, layerCount: total)
+                if offset == total - 1 {
+                    if localT > 0.0001 {
+                        container.zPosition = CGFloat(2 * total)
+                        container.transform = makeTransform(tx: incomingPose.translationX, scale: incomingPose.scale)
+                        container.opacity = incomingPose.opacity
+                    } else {
+                        container.zPosition = CGFloat(total)
+                        container.transform = CATransform3DIdentity
+                        container.opacity = 1.0
+                    }
+                } else {
+                    container.zPosition = CGFloat(2 * total - 1 - offset)
                     container.transform = CATransform3DIdentity
                     container.opacity = 1.0
                 }
@@ -671,10 +921,10 @@ final class LayerSwipeAnimator {
     }
 
     private func animateCatchUp(to translationX: CGFloat) {
-        guard var current = active, let front = layerContainers.first else { return }
+        guard var current = active else { return }
         let progress = clampedProgress(for: current, translationX: translationX)
-        if progress < 0.04 {
-            applyScrubLayout(progress: progress, direction: current.direction)
+        if abs(progress) < 0.04 {
+            applyScrubLayout(progress: progress)
             return
         }
 
@@ -683,8 +933,6 @@ final class LayerSwipeAnimator {
         current.catchUpUntil = CACurrentMediaTime() + duration
         active = current
 
-        let eased = LayerScrubMath.detentEasedFraction(min(1.0, progress))
-        let pose = glidingPose(for: eased, direction: current.direction)
         let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
 
         CATransaction.begin()
@@ -693,27 +941,50 @@ final class LayerSwipeAnimator {
             latest.catchUpUntil = 0
             self.active = latest
             let latestProgress = self.clampedProgress(for: latest, translationX: latest.latestTranslationX)
-            self.applyScrubLayout(progress: latestProgress, direction: latest.direction)
+            self.applyScrubLayout(progress: latestProgress)
         }
-        applyBasic(layer: front, keyPath: "transform", from: CATransform3DIdentity, to: pose.transform, duration: duration, timing: timing)
-        applyBasic(layer: front, keyPath: "opacity", from: Float(1.0), to: pose.opacity, duration: duration, timing: timing)
+        if progress > 0, let front = layerContainers.first {
+            let eased = LayerScrubMath.detentEasedFraction(min(1.0, progress))
+            let pose = glidingPose(for: eased, direction: .right)
+            applyBasic(layer: front, keyPath: "transform", from: CATransform3DIdentity, to: pose.transform, duration: duration, timing: timing)
+            applyBasic(layer: front, keyPath: "opacity", from: Float(1.0), to: pose.opacity, duration: duration, timing: timing)
+        } else if progress < 0, let back = stage1BackContainer {
+            let startPose = LayerScrubMath.pullInPose(eased: 0, glideDistance: Self.glideDistance)
+            let eased = LayerScrubMath.detentEasedFraction(min(1.0, -progress))
+            let targetPose = LayerScrubMath.pullInPose(eased: eased, glideDistance: Self.glideDistance)
+            applyBasic(
+                layer: back,
+                keyPath: "transform",
+                from: makeTransform(tx: startPose.translationX, scale: startPose.scale),
+                to: makeTransform(tx: targetPose.translationX, scale: targetPose.scale),
+                duration: duration,
+                timing: timing
+            )
+            applyBasic(layer: back, keyPath: "opacity", from: startPose.opacity, to: targetPose.opacity, duration: duration, timing: timing)
+        }
         CATransaction.commit()
     }
 
     private func animateUpgradeCatchUp(from prevProgress: CGFloat, to targetProgress: CGFloat) {
         guard var current = active, !layerContainers.isEmpty else { return }
         let total = layerContainers.count
-        let baseIndex = min(total - 1, max(0, Int(floor(targetProgress))))
-        guard baseIndex > 0 else {
-            applyScrubLayout(progress: targetProgress, direction: current.direction)
+        guard targetProgress >= 0 else {
+            applyScrubLayout(progress: targetProgress)
             return
         }
 
-        applyScrubLayout(progress: prevProgress, direction: current.direction)
-        let localT = max(0, targetProgress - CGFloat(baseIndex))
+        let step = Int(floor(targetProgress))
+        guard step > 0 else {
+            applyScrubLayout(progress: targetProgress)
+            return
+        }
+
+        applyScrubLayout(progress: prevProgress)
+        let localT = max(0, targetProgress - CGFloat(step))
         let eased = LayerScrubMath.detentEasedFraction(localT)
-        let activeCard = LayerScrubMath.cardDeckPose(eased: eased, direction: current.direction)
+        let activeCard = LayerScrubMath.cardDeckPose(eased: eased, direction: .right)
         let activeTransform = makeTransform(tx: activeCard.translationX, scale: activeCard.scale)
+        let activeIdx = LayerScrubMath.wrappedIndex(step, layerCount: total)
 
         let duration: CFTimeInterval = 0.055
         let sessionID = current.id
@@ -723,11 +994,13 @@ final class LayerSwipeAnimator {
         let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for idx in 0..<baseIndex {
-            layerContainers[idx].zPosition = CGFloat(total - idx)
-        }
-        if baseIndex < total {
-            layerContainers[baseIndex].zPosition = activeCard.isBehindStack ? CGFloat(total - baseIndex) : CGFloat(2 * total - baseIndex)
+        for (idx, container) in layerContainers.enumerated() {
+            let offset = LayerScrubMath.wrappedIndex(idx - step, layerCount: total)
+            if offset == 0 {
+                container.zPosition = activeCard.isBehindStack ? CGFloat(total) : CGFloat(2 * total)
+            } else {
+                container.zPosition = CGFloat(2 * total - offset)
+            }
         }
         CATransaction.commit()
 
@@ -737,19 +1010,18 @@ final class LayerSwipeAnimator {
             latest.catchUpUntil = 0
             self.active = latest
             let latestProgress = self.clampedProgress(for: latest, translationX: latest.latestTranslationX)
-            self.applyScrubLayout(progress: latestProgress, direction: latest.direction)
+            self.applyScrubLayout(progress: latestProgress)
         }
-        for idx in 0..<baseIndex {
-            let c = layerContainers[idx]
-            let fromT = c.presentation()?.transform ?? c.transform
-            let fromO = c.presentation()?.opacity ?? c.opacity
-            applyBasic(layer: c, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: duration, timing: timing)
-            applyBasic(layer: c, keyPath: "opacity", from: fromO, to: Float(1.0), duration: duration, timing: timing)
-        }
-        if baseIndex < total {
-            let activeLayer = layerContainers[baseIndex]
-            applyBasic(layer: activeLayer, keyPath: "transform", from: CATransform3DIdentity, to: activeTransform, duration: duration, timing: timing)
-            applyBasic(layer: activeLayer, keyPath: "opacity", from: Float(1.0), to: activeCard.opacity, duration: duration, timing: timing)
+        for (idx, container) in layerContainers.enumerated() {
+            let fromT = container.presentation()?.transform ?? container.transform
+            let fromO = container.presentation()?.opacity ?? container.opacity
+            if idx == activeIdx {
+                applyBasic(layer: container, keyPath: "transform", from: fromT, to: activeTransform, duration: duration, timing: timing)
+                applyBasic(layer: container, keyPath: "opacity", from: fromO, to: activeCard.opacity, duration: duration, timing: timing)
+            } else {
+                applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: duration, timing: timing)
+                applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: duration, timing: timing)
+            }
         }
         CATransaction.commit()
     }
@@ -760,17 +1032,17 @@ final class LayerSwipeAnimator {
         guard var current = active, !current.isFinishing else { return }
 
         let progress = clampedProgress(for: current, translationX: translationX)
-        let selectableCount = current.hasFullLayers ? current.layers.count : 2
-        let targetIndex = LayerScrubMath.targetIndexOnRelease(
+        let maxStepMag: Int? = current.hasFullLayers ? nil : 1
+        let targetSteps = LayerScrubMath.targetStepsOnRelease(
             progress: progress,
             velocityPointsPerSec: velocityX,
-            direction: current.direction,
-            layerCount: selectableCount,
-            stepPoints: Self.stepPoints
+            layerCount: current.layers.count,
+            stepPoints: Self.stepPoints,
+            maxStepMagnitude: maxStepMag
         )
 
-        if targetIndex == 0 {
-            animateSnapBackToOrigin()
+        if targetSteps == 0 {
+            animateSnapBackToOrigin(fromProgress: progress)
             return
         }
 
@@ -780,29 +1052,43 @@ final class LayerSwipeAnimator {
             stage2Task = nil
         }
 
+        let effectiveRotation = LayerScrubMath.wrappedIndex(targetSteps, layerCount: current.layers.count)
+        let deferReorderUntilLanded = (!current.hasFullLayers && targetSteps < 0 && backdropLayer == nil)
         current.isFinishing = true
         current.settleAnimDone = false
-        current.reorderDone = false
-        current.fadeOverlayOnDismiss = !current.hasFullLayers
+        current.reorderDone = (effectiveRotation == 0)
+        current.fadeOverlayOnDismiss = !current.hasFullLayers && targetSteps > 0
         active = current
 
         let sessionID = current.id
-        if targetIndex != current.lastDetentIndex {
+        if targetSteps != current.lastDetentIndex {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
 
-        // Gate 1: Run verified Z-order rotation on a background queue while our opaque 2x overlay hides the desktop.
-        // Wait 1 vsync (16ms) after WindowRaiser confirms the new Z-order so WindowServer finishes compositing.
-        isReorderingWindows = true
-        WindowRaiser.rotateFrontLayersToBack(count: targetIndex, in: current.layers) { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                guard let self else { return }
-                self.isReorderingWindows = false
-                guard var latest = self.active, latest.id == sessionID else { return }
-                latest.reorderDone = true
-                self.active = latest
-                self.tryDismissOverlay(sessionID: sessionID)
+        let startWindowReorder = { [weak self] in
+            guard let self, effectiveRotation > 0 else { return }
+            self.isReorderingWindows = true
+            WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: current.layers) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                    guard let self else { return }
+                    self.isReorderingWindows = false
+                    guard var latest = self.active, latest.id == sessionID else {
+                        self.notifyIdleIfReady()
+                        return
+                    }
+                    latest.reorderDone = true
+                    self.active = latest
+                    self.tryDismissOverlay(sessionID: sessionID)
+                    self.notifyIdleIfReady()
+                }
             }
+        }
+
+        // Gate 1: Run verified Z-order rotation on a background queue while our opaque 2x overlay hides the desktop.
+        // For Stage 1 Left (transparent overlay over live desktop), wait until the incoming layer lands opaque on top
+        // before raising the real window so it never pops underneath mid-glide.
+        if effectiveRotation > 0 && !deferReorderUntilLanded {
+            startWindowReorder()
         }
 
         // Safety timer so the overlay can never get stuck if an app ignores AX IPC.
@@ -811,86 +1097,146 @@ final class LayerSwipeAnimator {
             self.isReorderingWindows = false
             self.active = nil
             self.tearDownOverlay()
+            self.notifyIdleIfReady()
         }
         finishSafetyWorkItem = safety
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: safety)
 
-        // Gate 2: Settle layers cleanly.
-        // In Stage 2 (full card deck), layers already behind the stack glide straight home while any
-        // layer still in front (e.g. a fast short flick) arcs out to peak and then tucks behind.
-        let easeOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        // Gate 2: Settle layers cleanly for either forward (right) or backward (left) carousel rotation.
+        let easeOut = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
         let total = layerContainers.count
 
         if current.hasFullLayers {
-            let peakPose = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: current.direction)
-            let peakTransform = makeTransform(tx: peakPose.translationX, scale: peakPose.scale)
-            var needsFlipIndices: [Int] = []
-            for idx in 0..<min(targetIndex, total) {
-                if layerContainers[idx].zPosition > CGFloat(total) {
-                    needsFlipIndices.append(idx)
+            if targetSteps > 0 {
+                let peakPose = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: .right)
+                let peakTransform = makeTransform(tx: peakPose.translationX, scale: peakPose.scale)
+                let startStep = max(0, Int(floor(progress)))
+                var needsFlipIndices: [Int] = []
+                if startStep < targetSteps {
+                    for s in startStep..<targetSteps {
+                        let idx = LayerScrubMath.wrappedIndex(s, layerCount: total)
+                        if layerContainers[idx].zPosition > CGFloat(total), !needsFlipIndices.contains(idx) {
+                            needsFlipIndices.append(idx)
+                        }
+                    }
                 }
-            }
-            let phase1Duration: CFTimeInterval = needsFlipIndices.isEmpty ? 0.13 : 0.11
+                let phase1Duration: CFTimeInterval = needsFlipIndices.isEmpty ? 0.13 : 0.11
 
-            CATransaction.begin()
-            CATransaction.setCompletionBlock { [weak self] in
-                self?.finishBackTuckAndMarkAnimDone(
-                    sessionID: sessionID,
-                    targetIndex: targetIndex,
-                    needsFlipIndices: needsFlipIndices
-                )
-            }
-            for (idx, container) in layerContainers.enumerated() {
-                let fromT = container.presentation()?.transform ?? container.transform
-                let fromO = container.presentation()?.opacity ?? container.opacity
-                if idx < targetIndex {
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    self?.finishBackTuckAndMarkAnimDone(
+                        sessionID: sessionID,
+                        targetSteps: targetSteps,
+                        needsFlipIndices: needsFlipIndices
+                    )
+                }
+                for (idx, container) in layerContainers.enumerated() {
+                    let fromT = container.presentation()?.transform ?? container.transform
+                    let fromO = container.presentation()?.opacity ?? container.opacity
                     if needsFlipIndices.contains(idx) {
+                        container.zPosition = CGFloat(2 * total + 1)
                         applyBasic(layer: container, keyPath: "transform", from: fromT, to: peakTransform, duration: phase1Duration, timing: easeOut)
                         applyBasic(layer: container, keyPath: "opacity", from: fromO, to: peakPose.opacity, duration: phase1Duration, timing: easeOut)
                     } else {
-                        // Already tucked behind the stack during live scrubbing; glide cleanly to rest.
+                        let finalOffset = LayerScrubMath.wrappedIndex(idx - targetSteps, layerCount: total)
+                        container.zPosition = CGFloat(2 * total - finalOffset)
                         applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: phase1Duration, timing: easeOut)
                         applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: phase1Duration, timing: easeOut)
                     }
+                }
+                CATransaction.commit()
+            } else {
+                // Backward settle (left swipe): glide the target layer smoothly onto top from the right.
+                let finalTop = LayerScrubMath.wrappedIndex(targetSteps, layerCount: total)
+                let hiddenPose = LayerScrubMath.pullInPose(eased: 0, glideDistance: Self.glideDistance)
+                let hiddenTransform = makeTransform(tx: hiddenPose.translationX, scale: hiddenPose.scale)
+                let negProgress = max(0, -progress)
+                let completedSteps = Int(floor(negProgress))
+                let localT = negProgress - CGFloat(completedSteps)
+                let retractingIdx: Int? = (completedSteps == -targetSteps && localT > 0.0001)
+                    ? LayerScrubMath.wrappedIndex(-(completedSteps + 1), layerCount: total)
+                    : nil
+                let settleDuration: CFTimeInterval = 0.15
+
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    self?.finishBackTuckAndMarkAnimDone(sessionID: sessionID, targetSteps: targetSteps, needsFlipIndices: [])
+                }
+                for (idx, container) in layerContainers.enumerated() {
+                    let fromT = container.presentation()?.transform ?? container.transform
+                    let fromO = container.presentation()?.opacity ?? container.opacity
+                    if idx == retractingIdx {
+                        container.zPosition = CGFloat(2 * total + 1)
+                        applyBasic(layer: container, keyPath: "transform", from: fromT, to: hiddenTransform, duration: settleDuration, timing: easeOut)
+                        applyBasic(layer: container, keyPath: "opacity", from: fromO, to: hiddenPose.opacity, duration: settleDuration, timing: easeOut)
+                    } else if idx == finalTop {
+                        let wasAlreadyPullingIn = (container.zPosition >= CGFloat(2 * total))
+                        container.zPosition = CGFloat(2 * total)
+                        let startT = wasAlreadyPullingIn ? fromT : hiddenTransform
+                        let startO = wasAlreadyPullingIn ? fromO : hiddenPose.opacity
+                        applyBasic(layer: container, keyPath: "transform", from: startT, to: CATransform3DIdentity, duration: settleDuration, timing: easeOut)
+                        applyBasic(layer: container, keyPath: "opacity", from: startO, to: Float(1.0), duration: settleDuration, timing: easeOut)
+                    } else {
+                        let finalOffset = LayerScrubMath.wrappedIndex(idx - finalTop, layerCount: total)
+                        container.zPosition = CGFloat(2 * total - finalOffset)
+                        applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: settleDuration, timing: easeOut)
+                        applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: settleDuration, timing: easeOut)
+                    }
+                }
+                CATransaction.commit()
+            }
+        } else if targetSteps > 0 {
+            let exitPose = glidingPose(for: 1.0, direction: .right)
+            let glideDuration: CFTimeInterval = abs(progress) < 0.35 ? 0.24 : 0.16
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                self?.finishBackTuckAndMarkAnimDone(sessionID: sessionID, targetSteps: targetSteps, needsFlipIndices: [])
+            }
+            if let front = layerContainers.first {
+                let fromT = front.presentation()?.transform ?? front.transform
+                let fromO = front.presentation()?.opacity ?? front.opacity
+                if fromO > 0.01 {
+                    applyBasic(layer: front, keyPath: "transform", from: fromT, to: exitPose.transform, duration: glideDuration, timing: easeOut)
+                    applyBasic(layer: front, keyPath: "opacity", from: fromO, to: Float(0.0), duration: glideDuration * 0.90, timing: easeOut)
                 } else {
-                    container.zPosition = CGFloat(2 * total - idx)
-                    applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: phase1Duration, timing: easeOut)
-                    applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: phase1Duration, timing: easeOut)
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    front.transform = exitPose.transform
+                    front.opacity = 0.0
+                    CATransaction.commit()
                 }
             }
             CATransaction.commit()
         } else {
-            let exitPose = glidingPose(for: 1.0, direction: current.direction)
-            let glideDuration: CFTimeInterval = 0.15
+            // Stage 1 quick backward flick: glide backContainer smoothly from the right onto the front.
+            let glideDuration: CFTimeInterval = abs(progress) < 0.35 ? 0.24 : 0.16
 
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
-                self?.finishBackTuckAndMarkAnimDone(sessionID: sessionID, targetIndex: targetIndex, needsFlipIndices: [])
-            }
-            for (idx, container) in layerContainers.enumerated() {
-                let fromT = container.presentation()?.transform ?? container.transform
-                let fromO = container.presentation()?.opacity ?? container.opacity
-                if idx < targetIndex {
-                    if fromO > 0.01 {
-                        applyBasic(layer: container, keyPath: "transform", from: fromT, to: exitPose.transform, duration: glideDuration, timing: easeOut)
-                        applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(0.0), duration: glideDuration * 0.85, timing: easeOut)
-                    } else {
-                        CATransaction.begin()
-                        CATransaction.setDisableActions(true)
-                        container.transform = exitPose.transform
-                        container.opacity = 0.0
-                        CATransaction.commit()
-                    }
-                } else {
-                    applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: glideDuration, timing: easeOut)
-                    applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: glideDuration, timing: easeOut)
+                if deferReorderUntilLanded {
+                    startWindowReorder()
                 }
+                self?.finishBackTuckAndMarkAnimDone(sessionID: sessionID, targetSteps: targetSteps, needsFlipIndices: [])
+            }
+            if let front = layerContainers.first {
+                let fromT = front.presentation()?.transform ?? front.transform
+                let fromO = front.presentation()?.opacity ?? front.opacity
+                applyBasic(layer: front, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: glideDuration, timing: easeOut)
+                applyBasic(layer: front, keyPath: "opacity", from: fromO, to: Float(1.0), duration: glideDuration, timing: easeOut)
+            }
+            if let back = stage1BackContainer {
+                back.zPosition = 200
+                let fromT = back.presentation()?.transform ?? back.transform
+                let fromO = back.presentation()?.opacity ?? back.opacity
+                applyBasic(layer: back, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: glideDuration, timing: easeOut)
+                applyBasic(layer: back, keyPath: "opacity", from: fromO, to: Float(1.0), duration: glideDuration, timing: easeOut)
             }
             CATransaction.commit()
         }
     }
 
-    private func finishBackTuckAndMarkAnimDone(sessionID: UUID, targetIndex: Int, needsFlipIndices: [Int]) {
+    private func finishBackTuckAndMarkAnimDone(sessionID: UUID, targetSteps: Int, needsFlipIndices: [Int]) {
         guard var current = active, current.id == sessionID else { return }
 
         if !current.hasFullLayers || needsFlipIndices.isEmpty {
@@ -902,15 +1248,16 @@ final class LayerSwipeAnimator {
 
         // Drop any remaining flicked layer behind the stack at its peak offset, then slide smoothly to rest.
         let ease = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-        let peakPose = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: current.direction)
+        let peakPose = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: .right)
         let peakTransform = makeTransform(tx: peakPose.translationX, scale: peakPose.scale)
         let total = layerContainers.count
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for idx in needsFlipIndices where idx < total {
             let c = layerContainers[idx]
+            let finalOffset = LayerScrubMath.wrappedIndex(idx - targetSteps, layerCount: total)
             c.removeAllAnimations()
-            c.zPosition = CGFloat(total - idx)
+            c.zPosition = CGFloat(2 * total - finalOffset)
             c.transform = peakTransform
             c.opacity = peakPose.opacity
         }
@@ -942,7 +1289,7 @@ final class LayerSwipeAnimator {
         if current.fadeOverlayOnDismiss, let window = overlayWindow {
             // Stage 1 quick-flick path: smooth dissolve eases any exposed back-sliver of L0 into place.
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.16
+                ctx.duration = 0.14
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 window.animator().alphaValue = 0.0
             }, completionHandler: { [weak self] in
@@ -950,15 +1297,22 @@ final class LayerSwipeAnimator {
                     guard let self, self.active?.id == sessionID else { return }
                     self.active = nil
                     self.tearDownOverlay()
+                    self.notifyIdleIfReady()
                 }
             })
         } else {
             active = nil
             tearDownOverlay()
+            notifyIdleIfReady()
         }
     }
 
-    private func animateSnapBackToOrigin() {
+    private func notifyIdleIfReady() {
+        guard !isBusy else { return }
+        onIdle?()
+    }
+
+    private func animateSnapBackToOrigin(fromProgress progress: CGFloat) {
         guard var current = active, !current.isFinishing else { return }
         current.isFinishing = true
         active = current
@@ -967,7 +1321,7 @@ final class LayerSwipeAnimator {
         stage2Task?.cancel()
         stage2Task = nil
 
-        guard !layerContainers.isEmpty else {
+        guard !layerContainers.isEmpty || stage1BackContainer != nil else {
             active = nil
             tearDownOverlay()
             return
@@ -975,6 +1329,8 @@ final class LayerSwipeAnimator {
 
         let duration: CFTimeInterval = 0.18
         let easeOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        let hiddenPose = LayerScrubMath.pullInPose(eased: 0, glideDistance: Self.glideDistance)
+        let hiddenTransform = makeTransform(tx: hiddenPose.translationX, scale: hiddenPose.scale)
 
         let total = layerContainers.count
         CATransaction.begin()
@@ -983,33 +1339,55 @@ final class LayerSwipeAnimator {
             self.active = nil
             self.tearDownOverlay()
         }
-        for (idx, container) in layerContainers.enumerated() {
-            container.zPosition = CGFloat(2 * total - idx)
-            let fromT = container.presentation()?.transform ?? container.transform
-            let fromO = container.presentation()?.opacity ?? container.opacity
-            applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: duration, timing: easeOut)
-            applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: duration, timing: easeOut)
+        if progress < 0 {
+            if !current.hasFullLayers, let back = stage1BackContainer {
+                let fromT = back.presentation()?.transform ?? back.transform
+                let fromO = back.presentation()?.opacity ?? back.opacity
+                applyBasic(layer: back, keyPath: "transform", from: fromT, to: hiddenTransform, duration: duration, timing: easeOut)
+                applyBasic(layer: back, keyPath: "opacity", from: fromO, to: hiddenPose.opacity, duration: duration, timing: easeOut)
+            } else {
+                let backIdx = total - 1
+                for (idx, container) in layerContainers.enumerated() {
+                    let fromT = container.presentation()?.transform ?? container.transform
+                    let fromO = container.presentation()?.opacity ?? container.opacity
+                    if idx == backIdx && container.zPosition >= CGFloat(2 * total) {
+                        applyBasic(layer: container, keyPath: "transform", from: fromT, to: hiddenTransform, duration: duration, timing: easeOut)
+                        applyBasic(layer: container, keyPath: "opacity", from: fromO, to: hiddenPose.opacity, duration: duration, timing: easeOut)
+                    } else {
+                        container.zPosition = CGFloat(2 * total - 1 - idx)
+                        applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: duration, timing: easeOut)
+                        applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: duration, timing: easeOut)
+                    }
+                }
+            }
+        } else {
+            for (idx, container) in layerContainers.enumerated() {
+                container.zPosition = CGFloat(2 * total - idx)
+                let fromT = container.presentation()?.transform ?? container.transform
+                let fromO = container.presentation()?.opacity ?? container.opacity
+                applyBasic(layer: container, keyPath: "transform", from: fromT, to: CATransform3DIdentity, duration: duration, timing: easeOut)
+                applyBasic(layer: container, keyPath: "opacity", from: fromO, to: Float(1.0), duration: duration, timing: easeOut)
+            }
         }
         CATransaction.commit()
     }
 
     private func finishFallback(current: ActiveSession, translationX: CGFloat, velocityX: CGFloat) {
-        let progress = LayerScrubMath.continuousProgress(
+        let progress = LayerScrubMath.signedProgress(
             translationPoints: translationX,
-            direction: current.direction,
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
-        let target = LayerScrubMath.targetIndexOnRelease(
+        let targetSteps = LayerScrubMath.targetStepsOnRelease(
             progress: progress,
             velocityPointsPerSec: velocityX,
-            direction: current.direction,
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
-        if target > 0 {
+        let effectiveRotation = LayerScrubMath.wrappedIndex(targetSteps, layerCount: current.layers.count)
+        if effectiveRotation > 0 {
             isReorderingWindows = true
-            WindowRaiser.rotateFrontLayersToBack(count: target, in: current.layers) { [weak self] in
+            WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: current.layers) { [weak self] in
                 self?.isReorderingWindows = false
             }
         }
@@ -1019,6 +1397,8 @@ final class LayerSwipeAnimator {
         for c in layerContainers {
             c.removeAllAnimations()
         }
+        stage1BackContainer?.removeAllAnimations()
+        stage1BackContainer = nil
         layerContainers.removeAll()
         backdropLayer = nil
         overlayWindow?.orderOut(nil)
@@ -1057,17 +1437,89 @@ final class LayerSwipeAnimator {
 
     // MARK: - Two-Stage Full Native 2x Retina ScreenCaptureKit Pipeline
 
-    private static func captureStage1(
+    private nonisolated static func captureStage1LeftStandalone(
+        displayID: CGDirectDisplayID,
+        backWindowIDs: [CGWindowID],
+        backingScale: CGFloat
+    ) async -> (Stage1LeftScene, SCShareableContent)? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: true
+        ) else {
+            return nil
+        }
+        guard let scene = await captureStage1Left(
+            content: content,
+            displayID: displayID,
+            backWindowIDs: backWindowIDs,
+            backingScale: backingScale
+        ) else {
+            return nil
+        }
+        return (scene, content)
+    }
+
+    private nonisolated static func captureStage1Left(
+        content: SCShareableContent,
+        displayID: CGDirectDisplayID,
+        backWindowIDs: [CGWindowID],
+        backingScale: CGFloat
+    ) async -> Stage1LeftScene? {
+        do {
+            let byID = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
+            let backSCWindows = backWindowIDs.compactMap { byID[$0] }
+            guard !backSCWindows.isEmpty else { return nil }
+
+            let displayBounds = CGDisplayBounds(displayID)
+            let scale = max(1.0, backingScale)
+            let backSnapshot = try await captureWindowGroup(
+                scWindows: backSCWindows,
+                windowIDs: backWindowIDs,
+                displayBounds: displayBounds,
+                scale: scale
+            )
+            return Stage1LeftScene(
+                displayID: displayID,
+                backWindowIDs: backWindowIDs,
+                backLayer: backSnapshot
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func captureStage1RightStandalone(
         displayID: CGDirectDisplayID,
         screenSize: CGSize,
         frontWindowIDs: [CGWindowID],
         backingScale: CGFloat
     ) async -> (Stage1Scene, SCShareableContent)? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: true
+        ) else {
+            return nil
+        }
+        guard let scene = await captureStage1Right(
+            content: content,
+            displayID: displayID,
+            screenSize: screenSize,
+            frontWindowIDs: frontWindowIDs,
+            backingScale: backingScale
+        ) else {
+            return nil
+        }
+        return (scene, content)
+    }
+
+    private nonisolated static func captureStage1Right(
+        content: SCShareableContent,
+        displayID: CGDirectDisplayID,
+        screenSize: CGSize,
+        frontWindowIDs: [CGWindowID],
+        backingScale: CGFloat
+    ) async -> Stage1Scene? {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: true
-            )
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
                 return nil
             }
@@ -1096,23 +1548,23 @@ final class LayerSwipeAnimator {
             )
 
             let (bg, front) = try await (backdropImage, frontSnapshot)
-            let scene = Stage1Scene(
+            return Stage1Scene(
                 displayID: displayID,
                 frontWindowIDs: frontWindowIDs,
                 displayMinusFront: bg,
                 frontLayer: front
             )
-            return (scene, content)
         } catch {
             return nil
         }
     }
 
-    private static func captureStage2(
+    private nonisolated static func captureStage2(
         content: SCShareableContent,
         displayID: CGDirectDisplayID,
         screenSize: CGSize,
-        stage1: Stage1Scene,
+        frontLayer: CapturedLayerSnapshot?,
+        backLayer: CapturedLayerSnapshot?,
         allLayerWindowIDs: [[CGWindowID]],
         backingScale: CGFloat
     ) async -> Stage2Scene? {
@@ -1133,51 +1585,73 @@ final class LayerSwipeAnimator {
                 scale: scale
             )
 
-            let restCount = max(0, allLayerWindowIDs.count - 1)
-            for layerIdx in 1..<allLayerWindowIDs.count {
+            let total = allLayerWindowIDs.count
+            var preCaptured: [Int: CapturedLayerSnapshot] = [:]
+            if let frontLayer { preCaptured[0] = frontLayer }
+            if let backLayer, total >= 2 { preCaptured[total - 1] = backLayer }
+
+            var missingIndices: [Int] = []
+            for layerIdx in 0..<total where preCaptured[layerIdx] == nil {
                 let ids = allLayerWindowIDs[layerIdx]
                 let scWins = ids.compactMap { byID[$0] }
                 if scWins.count != ids.count {
                     return nil
                 }
+                missingIndices.append(layerIdx)
             }
 
-            let restLayers: [CapturedLayerSnapshot] = try await withThrowingTaskGroup(of: (Int, CapturedLayerSnapshot).self) { group in
-                for layerIdx in 1..<allLayerWindowIDs.count {
-                    let ids = allLayerWindowIDs[layerIdx]
-                    let scWins = ids.compactMap { byID[$0] }
-                    group.addTask {
-                        let snap = try await captureWindowGroup(
-                            scWindows: scWins,
-                            windowIDs: ids,
-                            displayBounds: displayBounds,
-                            scale: scale
-                        )
-                        return (layerIdx - 1, snap)
+            let capturedMissing: [(Int, CapturedLayerSnapshot)]
+            if !missingIndices.isEmpty {
+                capturedMissing = try await withThrowingTaskGroup(of: (Int, CapturedLayerSnapshot).self) { group in
+                    for layerIdx in missingIndices {
+                        let ids = allLayerWindowIDs[layerIdx]
+                        let scWins = ids.compactMap { byID[$0] }
+                        group.addTask {
+                            let snap = try await captureWindowGroup(
+                                scWindows: scWins,
+                                windowIDs: ids,
+                                displayBounds: displayBounds,
+                                scale: scale
+                            )
+                            return (layerIdx, snap)
+                        }
                     }
-                }
 
-                var ordered = Array<CapturedLayerSnapshot?>(repeating: nil, count: restCount)
-                for try await (idx, snap) in group {
-                    ordered[idx] = snap
+                    var pairs: [(Int, CapturedLayerSnapshot)] = []
+                    pairs.reserveCapacity(missingIndices.count)
+                    for try await pair in group {
+                        pairs.append(pair)
+                    }
+                    return pairs
                 }
-                return ordered.compactMap { $0 }
+            } else {
+                capturedMissing = []
             }
-            guard restLayers.count == restCount else { return nil }
+
+            for (idx, snap) in capturedMissing {
+                preCaptured[idx] = snap
+            }
+
+            var ordered: [CapturedLayerSnapshot] = []
+            ordered.reserveCapacity(total)
+            for idx in 0..<total {
+                guard let snap = preCaptured[idx] else { return nil }
+                ordered.append(snap)
+            }
 
             let wallpaper = try await wallpaperImg
             return Stage2Scene(
                 displayID: displayID,
                 layerWindowIDs: allLayerWindowIDs,
                 wallpaper: wallpaper,
-                layers: [stage1.frontLayer] + restLayers
+                layers: ordered
             )
         } catch {
             return nil
         }
     }
 
-    private static func captureDisplayImage(
+    private nonisolated static func captureDisplayImage(
         display: SCDisplay,
         excluding: [SCWindow],
         screenSize: CGSize,
@@ -1192,7 +1666,7 @@ final class LayerSwipeAnimator {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    private static func captureWindowGroup(
+    private nonisolated static func captureWindowGroup(
         scWindows: [SCWindow],
         windowIDs: [CGWindowID],
         displayBounds: CGRect,

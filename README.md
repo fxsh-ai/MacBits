@@ -5,10 +5,10 @@ MacBits is a native macOS menu bar app for small, toggleable macOS utilities, wi
 ## Included bits
 
 ### 3-Finger Layer Swipe
-Swipe left or right with three fingers on the trackpad to glide the front window layer aside and reveal the layer underneath.
+Swipe right with three fingers to push the front window layer to the back, or swipe left to pull the previous layer back on top, looping continuously around the stack like a carousel.
 
 - **Layer grouping:** Non-overlapping side-by-side windows share one layer and move together. Windows behind them form deeper layers.
-- **Bidirectional browsing:** Swipe either way to push layers aside, continue to step deeper, and swipe back to pull the previous layer forward.
+- **Looping carousel:** Swipe right to step forward through the stack and swipe left to pull the previous layer right back, looping smoothly in both directions.
 - **Live animation:** Pre-warms `ScreenCaptureKit` snapshots on 3-finger touch down and composites a 120fps CoreAnimation glide-away transition below the Dock and Menu Bar.
 
 ### Quit & Delete

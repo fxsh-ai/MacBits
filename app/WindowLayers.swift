@@ -129,29 +129,32 @@ enum WindowLayerEngine {
     }
 }
 
-/// Pure math for continuous multi-layer 3-finger scrubbing and magnetic detent snapping.
+/// Pure math for continuous bidirectional looping 3-finger scrubbing and magnetic detent snapping.
 enum LayerScrubMath {
     static let defaultStepPoints: CGFloat = 220
 
-    /// Maps horizontal drag points in `direction` into a continuous layer index `0...(layerCount - 1)`.
-    static func continuousProgress(
+    /// Wraps any signed layer step into `0..<(layerCount)`.
+    static func wrappedIndex(_ index: Int, layerCount: Int) -> Int {
+        guard layerCount > 0 else { return 0 }
+        return ((index % layerCount) + layerCount) % layerCount
+    }
+
+    /// Maps signed horizontal drag points into continuous looping carousel progress.
+    /// Positive progress (right swipe) sends front layers to the back; negative progress
+    /// (left swipe) pulls back layers forward onto the top of the stack.
+    static func signedProgress(
         translationPoints: CGFloat,
-        direction: SwipeDirection,
         layerCount: Int,
         stepPoints: CGFloat = defaultStepPoints
     ) -> CGFloat {
         guard layerCount >= 2, stepPoints > 0 else { return 0 }
-        let directed = translationPoints * CGFloat(direction.rawValue)
-        guard directed > 0 else { return 0 }
-        let maxIndex = CGFloat(layerCount - 1)
-        let raw = directed / stepPoints
-        return min(maxIndex, raw)
+        return translationPoints / stepPoints
     }
 
-    /// Nearest integer layer index for haptic detent ticks while scrubbing.
+    /// Nearest signed integer layer step for haptic detent ticks while scrubbing.
     static func detentIndex(for progress: CGFloat, layerCount: Int) -> Int {
         guard layerCount >= 2 else { return 0 }
-        return min(layerCount - 1, max(0, Int(progress.rounded())))
+        return Int(progress.rounded())
     }
 
     /// Subtle magnetic detent curve: gently holds near 0 and 1, snaps briskly through the midpoint.
@@ -217,32 +220,65 @@ enum LayerScrubMath {
         }
     }
 
-    /// Chooses the final target layer index on finger release using position + flick momentum.
-    static func targetIndexOnRelease(
+    /// Pure pose for pulling a back layer in from the right edge onto the front during a left swipe.
+    /// `eased` = 0 starts off to the right at 0 opacity; `eased` = 1 lands squarely on top at 1.0 opacity.
+    static func pullInPose(
+        eased: CGFloat,
+        glideDistance: CGFloat = 280,
+        minScale: CGFloat = 0.975
+    ) -> CardDeckPose {
+        let x = min(1.0, max(0.0, eased))
+        let remaining = 1.0 - x
+        let tx = remaining * glideDistance
+        let scale = 1.0 - (1.0 - minScale) * remaining
+        let opacity = Float(smoothstep(edge0: 0.0, edge1: 0.50, x: x))
+        return CardDeckPose(
+            translationX: tx,
+            scale: scale,
+            opacity: opacity,
+            isBehindStack: false
+        )
+    }
+
+    /// Chooses the signed target rotation step on finger release using position + flick momentum.
+    /// Positive steps rotate front layers to the back; negative steps pull back layers to the front.
+    static func targetStepsOnRelease(
         progress: CGFloat,
         velocityPointsPerSec: CGFloat,
-        direction: SwipeDirection,
         layerCount: Int,
-        stepPoints: CGFloat = defaultStepPoints
+        stepPoints: CGFloat = defaultStepPoints,
+        maxStepMagnitude: Int? = nil
     ) -> Int {
         guard layerCount >= 2, stepPoints > 0 else { return 0 }
-        let maxIndex = layerCount - 1
-        let directedVel = velocityPointsPerSec * CGFloat(direction.rawValue)
 
-        // Strong reversal flick snaps back toward the lower index cleanly.
-        if directedVel < -260 {
-            return max(0, Int(floor(progress)))
+        func clampStep(_ step: Int) -> Int {
+            guard let limit = maxStepMagnitude else { return step }
+            return max(-limit, min(limit, step))
         }
 
-        // Quick forward flick advances at least 1 layer even on a short swipe.
-        if directedVel >= 280 && progress >= 0.14 {
-            let projected = progress + (directedVel * 0.14) / stepPoints
+        // Strong reversal flick against the active side snaps back cleanly without overshooting zero.
+        if progress > 0 && velocityPointsPerSec < -260 {
+            return clampStep(Int(floor(progress)))
+        }
+        if progress < 0 && velocityPointsPerSec > 260 {
+            return clampStep(Int(ceil(progress)))
+        }
+
+        // Quick flick advances at least 1 layer in the flick direction even on a short swipe
+        // or when fingers lift immediately after horizontal lock (progress == 0 with high flick velocity).
+        if (velocityPointsPerSec >= 240 && progress >= 0.06) || (velocityPointsPerSec >= 360 && progress >= 0) {
+            let projected = progress + (velocityPointsPerSec * 0.14) / stepPoints
             let snapped = Int(projected.rounded())
-            return min(maxIndex, max(Int(floor(progress)) + 1, snapped))
+            return clampStep(max(Int(floor(progress)) + 1, snapped))
+        }
+        if (velocityPointsPerSec <= -240 && progress <= -0.06) || (velocityPointsPerSec <= -360 && progress <= 0) {
+            let projected = progress + (velocityPointsPerSec * 0.14) / stepPoints
+            let snapped = Int(projected.rounded())
+            return clampStep(min(Int(ceil(progress)) - 1, snapped))
         }
 
-        let projected = progress + (directedVel * 0.10) / stepPoints
-        return min(maxIndex, max(0, Int(projected.rounded())))
+        let projected = progress + (velocityPointsPerSec * 0.10) / stepPoints
+        return clampStep(Int(projected.rounded()))
     }
 }
 

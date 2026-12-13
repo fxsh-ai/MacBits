@@ -46,6 +46,8 @@ enum ThreeFingerSwipeEvent: Equatable, Sendable {
     case began(direction: SwipeDirection, normalizedDeltaX: Double)
     case changed(normalizedDeltaX: Double, normalizedVelocityX: Double)
     case ended(normalizedDeltaX: Double, normalizedVelocityX: Double)
+    /// Emitted when a very fast horizontal 3-finger flick lifts before `minHoldDuration` completes.
+    case quickFlick(direction: SwipeDirection)
     case cancelled
 }
 
@@ -54,7 +56,7 @@ enum ThreeFingerSwipeEvent: Equatable, Sendable {
 struct HorizontalThreeFingerRecognizer {
     private enum Phase {
         case idle
-        case armed(startX: Double, startY: Double, armedTimestamp: Double, lastX: Double, lastTimestamp: Double)
+        case armed(startX: Double, startY: Double, armedTimestamp: Double, lastX: Double, lastY: Double, lastTimestamp: Double)
         case tracking(
             startX: Double,
             lastX: Double,
@@ -111,7 +113,7 @@ struct HorizontalThreeFingerRecognizer {
             let event: ThreeFingerSwipeEvent?
             switch phase {
             case .tracking: event = finishIfTracking()
-            case .armed: event = .cancelled
+            case .armed: event = finishIfQuickArmedFlick() ?? .cancelled
             case .idle, .ignoredUntilRelease: event = nil
             }
             phase = .idle
@@ -122,11 +124,12 @@ struct HorizontalThreeFingerRecognizer {
             switch phase {
             case .tracking:
                 let event = finishIfTracking()
-                phase = .ignoredUntilRelease
+                phase = .idle
                 return event
             case .armed:
+                let event = finishIfQuickArmedFlick() ?? .cancelled
                 phase = .idle
-                return .cancelled
+                return event
             case .idle, .ignoredUntilRelease:
                 return nil
             }
@@ -141,10 +144,10 @@ struct HorizontalThreeFingerRecognizer {
             return nil
 
         case .idle:
-            phase = .armed(startX: cx, startY: cy, armedTimestamp: timestamp, lastX: cx, lastTimestamp: timestamp)
+            phase = .armed(startX: cx, startY: cy, armedTimestamp: timestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
             return .touchedDown
 
-        case .armed(let startX, let startY, let armedTimestamp, _, _):
+        case .armed(let startX, let startY, let armedTimestamp, _, _, _):
             let dx = cx - startX
             let dy = cy - startY
             let absX = abs(dx)
@@ -152,7 +155,7 @@ struct HorizontalThreeFingerRecognizer {
             let dist = hypot(absX, absY)
 
             if dist < 0.012 {
-                phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastTimestamp: timestamp)
+                phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
                 return nil
             }
 
@@ -165,17 +168,19 @@ struct HorizontalThreeFingerRecognizer {
             let heldDuration = max(0, timestamp - armedTimestamp)
             if heldDuration >= minHoldDuration && absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio {
                 let dir: SwipeDirection = dx >= 0 ? .right : .left
+                // Seed velocity from the pre-lock motion so a quick flick lifting right after lock still commits.
+                let initialVel = max(-8.0, min(8.0, dx / max(0.008, heldDuration)))
                 // Anchor drag origin at the lock point so layer motion begins smoothly from 0 with no frame-1 jump.
                 phase = .tracking(
                     startX: cx,
                     lastX: cx,
                     lastTimestamp: timestamp,
-                    smoothedVelocityX: 0
+                    smoothedVelocityX: initialVel
                 )
                 return .began(direction: dir, normalizedDeltaX: 0)
             }
 
-            phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastTimestamp: timestamp)
+            phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
             return nil
 
         case .tracking(let startX, let lastX, let lastTimestamp, let prevVel):
@@ -199,6 +204,20 @@ struct HorizontalThreeFingerRecognizer {
             return nil
         }
         return .ended(normalizedDeltaX: lastX - startX, normalizedVelocityX: smoothedVel)
+    }
+
+    private func finishIfQuickArmedFlick() -> ThreeFingerSwipeEvent? {
+        guard case .armed(let startX, let startY, _, let lastX, let lastY, _) = phase else {
+            return nil
+        }
+        let dx = lastX - startX
+        let dy = lastY - startY
+        let absX = abs(dx)
+        let absY = abs(dy)
+        guard absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio else {
+            return nil
+        }
+        return .quickFlick(direction: dx >= 0 ? .right : .left)
     }
 
     /// Decides whether a released gesture should commit a layer transition or spring back.
