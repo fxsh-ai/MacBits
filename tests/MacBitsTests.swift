@@ -195,6 +195,25 @@ private func testLayerScrubMath() {
     check(abs(LayerScrubMath.detentEasedFraction(1.0) - 1.0) < 0.001, "Detent curve at 1 must be 1")
     check(LayerScrubMath.detentEasedFraction(0.15) < 0.15, "Detent curve should gently hold near 0")
 
+    // 4b. Display-link settle curve: exact endpoints, strictly monotonic, zero overshoot.
+    check(abs(LayerScrubMath.settleCurve(0.0) - 0.0) < 0.001, "Settle curve at 0 must be 0")
+    check(abs(LayerScrubMath.settleCurve(1.0) - 1.0) < 0.001, "Settle curve at 1 must be 1")
+    var prevSettle: CGFloat = -0.001
+    var settleMonotonic = true
+    for i in 0...20 {
+        let v = LayerScrubMath.settleCurve(CGFloat(i) / 20.0, initialSlope: 2.0)
+        if v < prevSettle || v > 1.0001 { settleMonotonic = false }
+        prevSettle = v
+    }
+    check(settleMonotonic, "Settle curve must be strictly monotonic with zero overshoot")
+
+    // 4c. Live rapid-swipe retargeting: advances same-direction steps, unwinds to 0, rejects crossing 0 or spam overflow.
+    check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 1, deltaSteps: 1, layerCount: 3) == 2, "Right flick during right settle should advance target to 2")
+    check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 1, deltaSteps: -1, layerCount: 3) == 0, "Left flick during right settle should cleanly unwind target back to 0")
+    check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: -1, deltaSteps: -1, layerCount: 3) == -2, "Left flick during left settle should advance target to -2")
+    check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 1, deltaSteps: -2, layerCount: 3) == nil, "Retargeting must not cross zero mid-overlay")
+    check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 6, deltaSteps: 1, layerCount: 3) == nil, "Retargeting must cap queued step magnitude")
+
     // 5. Live card-deck tuck pose: continuous across Z-swap boundary, rests at 0/1, symmetric for left/right.
     let cardStart = LayerScrubMath.cardDeckPose(eased: 0.0, direction: .right)
     let cardBeforeSwap = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint - 0.0001, direction: .right)
@@ -411,6 +430,32 @@ private func testQuitAndDeleteParsing() {
     check(
         QuitAndDeleteTweak.extractOpenAppName(from: "Are you sure you want to empty the Trash?") == nil,
         "Should ignore unrelated Finder alerts"
+    )
+    check(
+        !QuitAndDeleteTweak.shouldPollForAlerts(frontmostBundleID: "com.google.Chrome", hasVisiblePanel: false),
+        "Should not poll Accessibility when a non-Finder app is frontmost and no panel is visible"
+    )
+    check(
+        QuitAndDeleteTweak.shouldPollForAlerts(frontmostBundleID: "com.apple.finder", hasVisiblePanel: false),
+        "Should poll when Finder is frontmost"
+    )
+    check(
+        QuitAndDeleteTweak.shouldPollForAlerts(frontmostBundleID: "com.google.Chrome", hasVisiblePanel: true),
+        "Should still poll while companion panel is visible so dismissal is tracked"
+    )
+    let candidates = QuitAndDeleteTweak.candidateAlertPIDs(
+        runningApps: [
+            (pid: 100, bundleID: "com.google.Chrome"),
+            (pid: 101, bundleID: "com.apple.finder"),
+            (pid: 102, bundleID: "com.spotify.client"),
+            (pid: 103, bundleID: "com.apple.coreservices.uiagent"),
+            (pid: 104, bundleID: "com.macbits.app"),
+        ],
+        ownPID: 104
+    )
+    check(
+        candidates == [101, 103],
+        "Should only scan Finder and system alert owner bundles, never third-party apps"
     )
 }
 

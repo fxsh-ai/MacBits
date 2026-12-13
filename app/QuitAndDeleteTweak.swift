@@ -32,6 +32,16 @@ final class QuitAndDeleteTweak: ObservableObject {
 
     private static let enabledDefaultsKey = "macbits.quitAndDelete.enabled"
     private static let logger = Logger(subsystem: "com.macbits.app", category: "QuitAndDelete")
+    nonisolated static let alertOwnerBundles: Set<String> = [
+        "com.apple.finder",
+        "com.apple.coreservices.uiagent",
+        "com.apple.UserNotificationCenter",
+    ]
+    private nonisolated static let openAppPatterns: [NSRegularExpression] = [
+        #"The item [“"](.+?)[”"] can[’']t be moved to the Trash because it[’']s open"#,
+        #"[“"](.+?)[”"] can[’']t be moved to the Trash because it[’']s open"#,
+        #"because the item [“"](.+?)[”"] is in use"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private var pollTimer: DispatchSourceTimer?
     private var visibleWatchTimer: DispatchSourceTimer?
@@ -44,6 +54,7 @@ final class QuitAndDeleteTweak: ObservableObject {
     private var currentAlertWindow: AXUIElement?
     private var dismissedAlertKey: String?
     private var isHiding: Bool = false
+    private let checkInFlightLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     init() {
         let defaults = UserDefaults.standard
@@ -81,10 +92,17 @@ final class QuitAndDeleteTweak: ObservableObject {
                 self?.handleFrontmostAppChanged(isFinder: isFinder)
             }
         }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(250))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(750), leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
-            self?.checkNowAsync()
+            Task { @MainActor [weak self] in
+                guard let self, self.isEnabled else { return }
+                let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                guard Self.shouldPollForAlerts(frontmostBundleID: frontBundle, hasVisiblePanel: self.panel != nil) else {
+                    return
+                }
+                self.checkNowAsync()
+            }
         }
         timer.resume()
         pollTimer = timer
@@ -106,6 +124,7 @@ final class QuitAndDeleteTweak: ObservableObject {
     private func handleFrontmostAppChanged(isFinder: Bool) {
         if isFinder {
             attachFinderObserverIfNeeded()
+            checkNowAsync()
         }
         guard let p = panel, !isHiding else { return }
         if isFinder {
@@ -116,6 +135,9 @@ final class QuitAndDeleteTweak: ObservableObject {
     }
 
     private func attachFinderObserverIfNeeded() {
+        if finderObserver != nil && observedFinderPID > 0 && kill(observedFinderPID, 0) == 0 {
+            return
+        }
         guard AXIsProcessTrusted() else { return }
         guard let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
             return
@@ -207,7 +229,17 @@ final class QuitAndDeleteTweak: ObservableObject {
     }
 
     nonisolated private func checkNowAsync() {
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        let acquired = checkInFlightLock.withLock { inFlight -> Bool in
+            if inFlight { return false }
+            inFlight = true
+            return true
+        }
+        guard acquired else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                self?.checkInFlightLock.withLock { $0 = false }
+            }
             let trusted = AXIsProcessTrusted()
             let detected = trusted ? Self.detectOpenAppAlert() : nil
             Task { @MainActor [weak self] in
@@ -223,44 +255,35 @@ final class QuitAndDeleteTweak: ObservableObject {
         let key: String
     }
 
-    nonisolated static func detectOpenAppAlert(ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) -> DetectedAlert? {
+    nonisolated static func shouldPollForAlerts(frontmostBundleID: String?, hasVisiblePanel: Bool) -> Bool {
+        if hasVisiblePanel { return true }
+        guard let bid = frontmostBundleID else { return false }
+        return alertOwnerBundles.contains(bid)
+    }
+
+    nonisolated static func candidateAlertPIDs(
+        runningApps: [(pid: pid_t, bundleID: String?)],
+        ownPID: pid_t
+    ) -> [pid_t] {
         var candidatePIDs: [pid_t] = []
         var seenPIDs: Set<pid_t> = [ownPID]
+        for app in runningApps {
+            guard app.pid > 0,
+                  !seenPIDs.contains(app.pid),
+                  let bid = app.bundleID,
+                  alertOwnerBundles.contains(bid)
+            else { continue }
+            seenPIDs.insert(app.pid)
+            candidatePIDs.append(app.pid)
+        }
+        return candidatePIDs
+    }
 
-        func addPID(_ pid: pid_t) {
-            if pid > 0 && !seenPIDs.contains(pid) {
-                seenPIDs.insert(pid)
-                candidatePIDs.append(pid)
-            }
+    nonisolated static func detectOpenAppAlert(ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) -> DetectedAlert? {
+        let runningApps = NSWorkspace.shared.runningApplications.map {
+            (pid: $0.processIdentifier, bundleID: $0.bundleIdentifier)
         }
-
-        let priorityBundles: Set<String> = [
-            "com.apple.finder",
-            "com.apple.coreservices.uiagent",
-            "com.apple.UserNotificationCenter",
-        ]
-        for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier, priorityBundles.contains(bid) {
-                addPID(app.processIdentifier)
-            }
-        }
-        if let front = NSWorkspace.shared.frontmostApplication {
-            addPID(front.processIdentifier)
-        }
-
-        if let cgList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for info in cgList {
-                guard let pidNum = info[kCGWindowOwnerPID as String] as? Int32 else { continue }
-                let layer = info[kCGWindowLayer as String] as? Int ?? 0
-                let bounds = info[kCGWindowBounds as String] as? [String: Any]
-                let width = (bounds?["Width"] as? Double) ?? 0
-                let height = (bounds?["Height"] as? Double) ?? 0
-                let isDialogSized = width >= 150 && width <= 720 && height >= 80 && height <= 520
-                if layer >= 3 || isDialogSized {
-                    addPID(pidNum)
-                }
-            }
-        }
+        let candidatePIDs = candidateAlertPIDs(runningApps: runningApps, ownPID: ownPID)
 
         for pid in candidatePIDs {
             let appEl = AXUIElementCreateApplication(pid)
@@ -275,7 +298,9 @@ final class QuitAndDeleteTweak: ObservableObject {
             var windowsVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsVal) == .success,
                let windows = windowsVal as? [AXUIElement] {
-                candidateWindows.append(contentsOf: windows)
+                for win in windows where !candidateWindows.contains(where: { CFEqual($0, win) }) {
+                    candidateWindows.append(win)
+                }
             }
 
             for win in candidateWindows {
@@ -289,7 +314,7 @@ final class QuitAndDeleteTweak: ObservableObject {
                     }
                 }
 
-                if let frame = windowFrame(of: win), frame.width > 820 && frame.height > 550 {
+                guard let frame = windowFrame(of: win), frame.width <= 820 && frame.height <= 550 else {
                     continue
                 }
                 if let alert = matchAlert(in: win, fallbackWindow: win) {
@@ -301,27 +326,24 @@ final class QuitAndDeleteTweak: ObservableObject {
     }
 
     private nonisolated static func matchAlert(in element: AXUIElement, fallbackWindow: AXUIElement) -> DetectedAlert? {
-        for text in collectTexts(from: element, maxDepth: 10) {
-            if let appName = extractOpenAppName(from: text) {
-                guard let frame = windowFrame(of: element) ?? windowFrame(of: fallbackWindow) else {
-                    continue
-                }
-                let key = "\(appName)@\(Int(frame.origin.x)),\(Int(frame.origin.y))"
-                return DetectedAlert(appName: appName, frame: frame, window: element, key: key)
-            }
+        guard let appName = findOpenAppName(in: element, maxDepth: 6),
+              let frame = windowFrame(of: element) ?? windowFrame(of: fallbackWindow)
+        else {
+            return nil
         }
-        return nil
+        let key = "\(appName)@\(Int(frame.origin.x)),\(Int(frame.origin.y))"
+        return DetectedAlert(appName: appName, frame: frame, window: element, key: key)
     }
 
-    private nonisolated static func collectTexts(from element: AXUIElement, maxDepth: Int) -> [String] {
-        guard maxDepth >= 0 else { return [] }
-        var results: [String] = []
+    private nonisolated static func findOpenAppName(in element: AXUIElement, maxDepth: Int) -> String? {
+        guard maxDepth >= 0 else { return nil }
 
         for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
             var val: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, attr as CFString, &val) == .success,
-               let str = val as? String, str.count >= 12 {
-                results.append(str)
+               let str = val as? String, str.count >= 12,
+               let appName = extractOpenAppName(from: str) {
+                return appName
             }
         }
 
@@ -329,26 +351,20 @@ final class QuitAndDeleteTweak: ObservableObject {
         if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenVal) == .success,
            let children = childrenVal as? [AXUIElement] {
             for child in children {
-                results.append(contentsOf: collectTexts(from: child, maxDepth: maxDepth - 1))
+                if let appName = findOpenAppName(in: child, maxDepth: maxDepth - 1) {
+                    return appName
+                }
             }
         }
-        return results
+        return nil
     }
 
     nonisolated static func extractOpenAppName(from rawText: String) -> String? {
         let normalized = rawText
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let patterns = [
-            #"The item [“"](.+?)[”"] can[’']t be moved to the Trash because it[’']s open"#,
-            #"[“"](.+?)[”"] can[’']t be moved to the Trash because it[’']s open"#,
-            #"because the item [“"](.+?)[”"] is in use"#,
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-                continue
-            }
-            let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        for regex in openAppPatterns {
             if let match = regex.firstMatch(in: normalized, options: [], range: range),
                let nameRange = Range(match.range(at: 1), in: normalized) {
                 let name = String(normalized[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)

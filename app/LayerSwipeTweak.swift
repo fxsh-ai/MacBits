@@ -181,7 +181,9 @@ final class LayerSwipeTweak: ObservableObject {
                 } else {
                     dir = queuedDir
                 }
-                enqueueRapidSwipe(dir)
+                if !animator.retargetFinishingSwipe(direction: dir) {
+                    enqueueRapidSwipe(dir)
+                }
                 return
             }
             guard activeLayers.count >= 2 else { return }
@@ -194,6 +196,9 @@ final class LayerSwipeTweak: ObservableObject {
         case .quickFlick(let direction):
             activeLayers = []
             busySwipeDirection = nil
+            if animator.retargetFinishingSwipe(direction: direction) {
+                return
+            }
             if animator.isBusy {
                 enqueueRapidSwipe(direction)
             } else {
@@ -305,7 +310,9 @@ final class LayerSwipeTweak: ObservableObject {
             let dir: SwipeDirection = abs(translationPoints) >= 12
                 ? (translationPoints >= 0 ? .right : .left)
                 : queuedDir
-            enqueueRapidSwipe(dir)
+            if !animator.retargetFinishingSwipe(direction: dir) {
+                enqueueRapidSwipe(dir)
+            }
             return
         }
         guard activeLayers.count >= 2 else { return }
@@ -324,6 +331,9 @@ final class LayerSwipeTweak: ObservableObject {
         let cached = prewarmedExternal
         prewarmedExternal = nil
 
+        if animator.retargetFinishingSwipe(direction: direction) {
+            return
+        }
         if animator.isBusy {
             enqueueRapidSwipe(direction)
             return

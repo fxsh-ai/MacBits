@@ -172,6 +172,15 @@ enum LayerScrubMath {
         return t * t * (3.0 - 2.0 * t)
     }
 
+    /// Monotonic cubic Hermite curve from 0 to 1 with configurable launch slope (`0...2.4`) and cushioned 0-velocity landing.
+    /// Used by the VSync display-link settle driver so quick flicks follow the exact same smooth path as manual dragging.
+    static func settleCurve(_ t: CGFloat, initialSlope: CGFloat = 1.25) -> CGFloat {
+        let x = min(1.0, max(0.0, t))
+        let m0 = min(2.4, max(0.0, initialSlope))
+        let oneMinusX = 1.0 - x
+        return x * x * (3.0 - 2.0 * x) + m0 * x * oneMinusX * oneMinusX
+    }
+
     /// Pure pose for the live card-deck tuck curve as a single layer advances across `eased` in `0...1`.
     /// Phase A (`0..<swapPoint`): glides out in front of the stack while softly fading toward `minOpacity`.
     /// Phase B (`swapPoint...1`): drops behind the remaining stack and glides home back to full opacity.
