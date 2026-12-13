@@ -3,8 +3,8 @@ import Combine
 import CoreGraphics
 import Foundation
 
-/// Coordinates 3-finger trackpad swipes, window-layer detection, live CoreAnimation transitions,
-/// and Accessibility window raising.
+/// Coordinates 3-finger trackpad scrubbing, window-layer detection, multi-layer CoreAnimation
+/// transitions with haptic detents, and Accessibility window raising.
 @MainActor
 final class LayerSwipeTweak: ObservableObject {
     @Published var isEnabled: Bool {
@@ -34,14 +34,10 @@ final class LayerSwipeTweak: ObservableObject {
     private static let liveAnimationDefaultsKey = "macbits.layerSwipe.liveAnimation"
 
     private let tracker = MultitouchTracker()
-    private let session = LayerSwipeSession(sessionTimeout: 4.5)
     private let animator = LayerSwipeAnimator()
 
-    private var appActivateObserver: NSObjectProtocol?
-    private var suppressAppActivationUntil: TimeInterval = 0
+    private var activeLayers: [WindowLayer] = []
     private var activeScreenWidth: CGFloat = 1440
-    private var activePlan: LayerPlanOutcome = .unavailable
-    private var activeDirection: SwipeDirection = .right
 
     init() {
         let defaults = UserDefaults.standard
@@ -67,42 +63,18 @@ final class LayerSwipeTweak: ObservableObject {
 
     deinit {
         tracker.stop()
-        if let obs = appActivateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-        }
     }
 
     func start() {
         tracker.start()
         attachedTrackpadCount = tracker.attachedDeviceCount
-
-        if appActivateObserver == nil {
-            appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didActivateApplicationNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if now > self.suppressAppActivationUntil {
-                        self.session.reset()
-                    }
-                }
-            }
-        }
     }
 
     func stop() {
         tracker.stop()
         animator.cancelAll()
-        session.reset()
+        activeLayers = []
         attachedTrackpadCount = 0
-
-        if let obs = appActivateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            appActivateObserver = nil
-        }
     }
 
     func refreshStatus() {
@@ -129,16 +101,32 @@ final class LayerSwipeTweak: ObservableObject {
         LayerSwipeAnimator.requestScreenRecordingPermission()
     }
 
-    // MARK: - Swipe Event Pipeline
+    // MARK: - Continuous Multi-Layer Swipe Pipeline
 
     private func handleSwipeEvent(_ event: ThreeFingerSwipeEvent) {
         guard isEnabled else { return }
 
         switch event {
-        case .began(let direction, let normalizedDeltaX):
-            // Commit any fast flick still awaiting capture before inspecting layers and planning the next swipe.
+        case .touchedDown:
+            guard !animator.isBusy else { return }
             animator.flushPendingCommit()
+            guard WindowRaiser.isAccessibilityGranted() else { return }
+            guard let screen = LiveWindowInspector.activeScreen() else { return }
+            let displayID = LiveWindowInspector.displayID(for: screen)
+            let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+            currentLayerCount = liveLayers.count
+            guard liveLayers.count >= 2 else { return }
 
+            animator.prewarmScene(
+                screen: screen,
+                displayID: displayID,
+                layers: liveLayers,
+                useLiveAnimation: useLiveAnimation
+            )
+
+        case .began(let direction, let normalizedDeltaX):
+            guard !animator.isBusy else { return }
+            animator.flushPendingCommit()
             guard WindowRaiser.isAccessibilityGranted() else {
                 accessibilityGranted = false
                 return
@@ -147,62 +135,46 @@ final class LayerSwipeTweak: ObservableObject {
             let displayID = LiveWindowInspector.displayID(for: screen)
             let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
             currentLayerCount = liveLayers.count
+            guard liveLayers.count >= 2 else {
+                animator.clearPrewarm()
+                return
+            }
 
-            let now = ProcessInfo.processInfo.systemUptime
-            let outcome = session.planSwipe(
-                direction: direction,
-                liveLayers: liveLayers,
-                displayID: displayID,
-                now: now
-            )
-
-            activePlan = outcome
-            activeDirection = direction
+            activeLayers = liveLayers
             activeScreenWidth = screen.frame.width
 
-            guard outcome != .unavailable else { return }
-
-            animator.beginTransition(
+            animator.beginScrub(
                 screen: screen,
                 displayID: displayID,
                 direction: direction,
-                outcome: outcome,
+                layers: liveLayers,
                 useLiveAnimation: useLiveAnimation
             )
-            let tx = normalizedToPoints(normalizedDeltaX)
-            animator.update(translationX: tx, velocityX: 0)
+            animator.update(translationX: normalizedToPoints(normalizedDeltaX), velocityX: 0)
 
         case .changed(let normalizedDeltaX, let normalizedVelocityX):
-            guard activePlan != .unavailable else { return }
-            let tx = normalizedToPoints(normalizedDeltaX)
-            let vx = normalizedToPoints(normalizedVelocityX)
-            animator.update(translationX: tx, velocityX: vx)
+            guard activeLayers.count >= 2 else { return }
+            animator.update(
+                translationX: normalizedToPoints(normalizedDeltaX),
+                velocityX: normalizedToPoints(normalizedVelocityX)
+            )
 
         case .ended(let normalizedDeltaX, let normalizedVelocityX):
-            guard activePlan != .unavailable else { return }
-            let tx = normalizedToPoints(normalizedDeltaX)
-            let vx = normalizedToPoints(normalizedVelocityX)
-            let plan = activePlan
-            let direction = activeDirection
-            activePlan = .unavailable
-
-            animator.end(translationX: tx, velocityX: vx) { [weak self] in
-                guard let self else { return }
-                guard case .transition(_, let incoming, let targetIndex, _, _) = plan else { return }
-                let now = ProcessInfo.processInfo.systemUptime
-                self.suppressAppActivationUntil = now + 0.75
-                self.session.commitTransition(toIndex: targetIndex, direction: direction, now: now)
-                WindowRaiser.bringLayerToFront(incoming)
-            }
+            guard activeLayers.count >= 2 else { return }
+            activeLayers = []
+            animator.end(
+                translationX: normalizedToPoints(normalizedDeltaX),
+                velocityX: normalizedToPoints(normalizedVelocityX)
+            )
 
         case .cancelled:
-            activePlan = .unavailable
+            activeLayers = []
             animator.cancel()
         }
     }
 
     private func normalizedToPoints(_ normalized: Double) -> CGFloat {
-        // Maps normalized trackpad delta (0..1) into natural screen points.
+        // Maps normalized trackpad delta (0..1) so a comfortable single sweep reaches 4-5 layers at 220pt/layer.
         CGFloat(normalized) * activeScreenWidth * 0.76
     }
 }

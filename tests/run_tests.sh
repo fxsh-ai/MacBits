@@ -18,10 +18,14 @@ swiftc \
   -parse-as-library \
   "${SDK_FLAGS[@]}" \
   -target arm64-apple-macosx14.0 \
+  -framework SwiftUI \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework CoreGraphics \
   "$ROOT_DIR/app/WindowLayers.swift" \
+  "$ROOT_DIR/app/WindowRaiser.swift" \
   "$ROOT_DIR/app/MultitouchTracker.swift" \
+  "$ROOT_DIR/app/QuitAndDeleteTweak.swift" \
   "$ROOT_DIR/tests/MacBitsTests.swift" \
   -o "$TEST_BIN"
 

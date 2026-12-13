@@ -27,217 +27,130 @@ final class LoginItemController: ObservableObject {
     }
 }
 
+@MainActor
+final class MacBitsAppDelegate: NSObject, NSApplicationDelegate {
+    let layerSwipe = LayerSwipeTweak()
+    let quitAndDelete = QuitAndDeleteTweak()
+    let loginItem = LoginItemController()
+    let windowController = MacBitsWindowController()
+
+    func openMainWindow() {
+        windowController.show(
+            layerSwipe: layerSwipe,
+            quitAndDelete: quitAndDelete,
+            loginItem: loginItem
+        )
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openMainWindow()
+        }
+        return true
+    }
+}
+
 @main
 struct MacBitsApp: App {
-    @StateObject private var layerSwipe = LayerSwipeTweak()
-    @StateObject private var loginItem = LoginItemController()
+    @NSApplicationDelegateAdaptor(MacBitsAppDelegate.self) private var appDelegate
 
     var body: some Scene {
         MenuBarExtra {
-            MacBitsMenuView(layerSwipe: layerSwipe, loginItem: loginItem)
+            MacBitsMenuView(
+                layerSwipe: appDelegate.layerSwipe,
+                quitAndDelete: appDelegate.quitAndDelete,
+                loginItem: appDelegate.loginItem,
+                onOpenApp: { appDelegate.openMainWindow() }
+            )
         } label: {
-            Image(systemName: layerSwipe.isEnabled ? "square.3.layers.3d.top.filled" : "square.3.layers.3d")
+            MacBitsMenuIcon(
+                layerSwipe: appDelegate.layerSwipe,
+                quitAndDelete: appDelegate.quitAndDelete
+            )
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-struct MacBitsMenuView: View {
+private struct MacBitsMenuIcon: View {
     @ObservedObject var layerSwipe: LayerSwipeTweak
-    @ObservedObject var loginItem: LoginItemController
+    @ObservedObject var quitAndDelete: QuitAndDeleteTweak
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
+        let active = layerSwipe.isEnabled || quitAndDelete.isEnabled
+        Image(systemName: active ? "square.3.layers.3d.top.filled" : "square.3.layers.3d")
+    }
+}
+
+struct MacBitsMenuView: View {
+    @ObservedObject var layerSwipe: LayerSwipeTweak
+    @ObservedObject var quitAndDelete: QuitAndDeleteTweak
+    @ObservedObject var loginItem: LoginItemController
+    let onOpenApp: () -> Void
+
+    private var anyBitEnabled: Bool {
+        layerSwipe.isEnabled || quitAndDelete.isEnabled
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("MacBits")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Button(anyBitEnabled ? "Disable All" : "Enable All") {
+                    let target = !anyBitEnabled
+                    layerSwipe.isEnabled = target
+                    quitAndDelete.isEnabled = target
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
 
             Divider()
 
-            tweakSection
+            VStack(alignment: .leading, spacing: 8) {
+                toggleRow("3-Finger Layer Swipe", isOn: $layerSwipe.isEnabled)
+                toggleRow("Quit & Delete", isOn: $quitAndDelete.isEnabled)
+            }
 
             Divider()
 
-            permissionsSection
+            Toggle("Launch at Login", isOn: Binding(
+                get: { loginItem.isEnabled },
+                set: { loginItem.setEnabled($0) }
+            ))
+            .font(.caption)
+            .toggleStyle(.checkbox)
 
-            Divider()
-
-            footer
+            HStack {
+                Button("Open MacBits...", action: onOpenApp)
+                    .controlSize(.small)
+                Spacer()
+                Button("Quit") {
+                    NSApp.terminate(nil)
+                }
+                .keyboardShortcut("q")
+                .controlSize(.small)
+            }
         }
-        .padding(14)
-        .frame(width: 300)
+        .padding(12)
+        .frame(width: 228)
         .onAppear {
             layerSwipe.refreshStatus()
             loginItem.refresh()
         }
     }
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("MacBits")
-                    .font(.headline)
-                Text("Small macOS utilities")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if layerSwipe.isEnabled && layerSwipe.accessibilityGranted {
-                Label("\(layerSwipe.currentLayerCount) layers", systemImage: "square.2.layers.3d")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var anyTweakEnabled: Bool {
-        layerSwipe.isEnabled
-    }
-
-    private func setAllTweaksEnabled(_ enabled: Bool) {
-        layerSwipe.isEnabled = enabled
-    }
-
-    private var tweakSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Bits")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button(anyTweakEnabled ? "Disable All" : "Enable All") {
-                    setAllTweaksEnabled(!anyTweakEnabled)
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-            }
-
-            Toggle(isOn: $layerSwipe.isEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("3-Finger Layer Swipe")
-                        .font(.callout.weight(.medium))
-                    Text("Swipe 3 fingers left or right to send the front window layer behind the next one.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .toggleStyle(.switch)
-
-            if layerSwipe.isEnabled {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Live swipe animation", isOn: $layerSwipe.useLiveAnimation)
-                        .font(.caption)
-                        .toggleStyle(.checkbox)
-                        .disabled(!layerSwipe.screenRecordingGranted)
-
-                    if layerSwipe.attachedTrackpadCount == 0 {
-                        Label("No multitouch trackpad detected", systemImage: "exclamationmark.triangle")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-
-                    if layerSwipe.systemThreeFingerConflict {
-                        Label(
-                            "macOS 3-finger swipe or drag is enabled in Trackpad Settings and may intercept gestures.",
-                            systemImage: "exclamationmark.triangle"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.leading, 2)
-            }
-        }
-    }
-
-    private var permissionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Permissions")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            permissionRow(
-                title: "Accessibility",
-                subtitle: "Required to reorder windows",
-                granted: layerSwipe.accessibilityGranted,
-                actionLabel: "Grant"
-            ) {
-                layerSwipe.requestAccessibility()
-            }
-
-            permissionRow(
-                title: "Screen Recording",
-                subtitle: "Enables 120fps live swipe animation",
-                granted: layerSwipe.screenRecordingGranted,
-                actionLabel: "Enable"
-            ) {
-                layerSwipe.requestScreenRecording()
-            }
-        }
-    }
-
-    private func permissionRow(
-        title: String,
-        subtitle: String,
-        granted: Bool,
-        actionLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "circle.dashed")
-                .foregroundStyle(granted ? .green : .secondary)
+    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Text(title)
                 .font(.callout)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption.weight(.medium))
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
             Spacer()
-
-            if !granted {
-                Button(actionLabel, action: action)
-                    .controlSize(.small)
-            }
-        }
-    }
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Launch at Login", isOn: Binding(
-                get: { loginItem.isEnabled },
-                set: { newValue in
-                    loginItem.setEnabled(newValue)
-                }
-            ))
-            .font(.caption)
-            .toggleStyle(.checkbox)
-
-            if let err = loginItem.errorMessage {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Button("Refresh") {
-                    layerSwipe.refreshStatus()
-                    loginItem.refresh()
-                }
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
                 .controlSize(.small)
-
-                Spacer()
-
-                Button("Quit MacBits") {
-                    NSApp.terminate(nil)
-                }
-                .keyboardShortcut("q")
-                .controlSize(.small)
-            }
         }
     }
 }

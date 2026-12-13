@@ -33,8 +33,23 @@ swiftc \
   "$ROOT_DIR/app/WindowRaiser.swift" \
   "$ROOT_DIR/app/LayerSwipeAnimator.swift" \
   "$ROOT_DIR/app/LayerSwipeTweak.swift" \
+  "$ROOT_DIR/app/QuitAndDeleteTweak.swift" \
+  "$ROOT_DIR/app/MacBitsWindowView.swift" \
   "$ROOT_DIR/app/MacBitsApp.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+ICON_SRC="$ROOT_DIR/app/icon-1024.png"
+if [[ -f "$ICON_SRC" ]]; then
+  ICONSET="$BUILD_DIR/AppIcon.iconset"
+  rm -rf "$ICONSET"
+  mkdir -p "$ICONSET"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -45,6 +60,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>MacBits</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.macbits.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -70,6 +87,9 @@ PLIST
 SIGN_IDENTITY="${MACBITS_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development|Developer ID Application|MacBits/ { if (!found) { print $2; found=1 } }' || true)"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -p codesigning 2>/dev/null | awk '/"MacBits Local"/ { if (!found) { print $2; found=1 } }' || true)"
 fi
 if [[ -n "$SIGN_IDENTITY" ]]; then
   codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE"

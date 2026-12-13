@@ -27,28 +27,13 @@ struct WindowLayer: Equatable, Sendable {
 enum SwipeDirection: Int, Equatable, Sendable {
     case left = -1
     case right = 1
-
-    var opposite: SwipeDirection {
-        self == .left ? .right : .left
-    }
-}
-
-enum LayerPlanOutcome: Equatable, Sendable {
-    case transition(
-        outgoing: WindowLayer,
-        incoming: WindowLayer,
-        targetIndex: Int,
-        totalLayers: Int,
-        isReturning: Bool
-    )
-    case boundary(current: WindowLayer, totalLayers: Int)
-    case unavailable
 }
 
 /// Pure, deterministic window-layer partitioning and swipe-session stack logic.
 enum WindowLayerEngine {
     static let ignoredOwnerNames: Set<String> = [
         "Window Server",
+        "WindowManager",
         "Dock",
         "Control Center",
         "SystemUIServer",
@@ -62,11 +47,11 @@ enum WindowLayerEngine {
         "MacBits",
     ]
 
-    /// Returns true if two window rects meaningfully overlap (ignoring small border overlaps from tiled side-by-side windows).
+    /// Returns true if two window rects meaningfully overlap (ignoring slight overlaps between side-by-side windows).
     static func windowsOverlap(
         _ a: CGRect,
         _ b: CGRect,
-        minOverlapFraction: CGFloat = 0.08
+        minOverlapFraction: CGFloat = 0.15
     ) -> Bool {
         let inter = a.intersection(b)
         if inter.isNull || inter.isEmpty { return false }
@@ -81,7 +66,7 @@ enum WindowLayerEngine {
     /// windows is placed in `1 + max(depth of overlapping earlier windows)`.
     static func partitionIntoLayers(
         _ windows: [WindowDescriptor],
-        minOverlapFraction: CGFloat = 0.08
+        minOverlapFraction: CGFloat = 0.15
     ) -> [WindowLayer] {
         guard !windows.isEmpty else { return [] }
 
@@ -117,86 +102,147 @@ enum WindowLayerEngine {
         if inter.isNull || inter.isEmpty { return 0 }
         return (inter.width * inter.height) / winArea
     }
+
+    /// Converts a window frame in Quartz global coordinates (top-left origin) into local AppKit
+    /// coordinates (bottom-left origin) relative to `displayQuartzBounds`.
+    static func quartzToLocalAppKitFrame(_ quartzRect: CGRect, inDisplayQuartzBounds displayBounds: CGRect) -> CGRect {
+        let localX = quartzRect.origin.x - displayBounds.origin.x
+        let localY = displayBounds.height - ((quartzRect.origin.y - displayBounds.origin.y) + quartzRect.height)
+        return CGRect(x: localX, y: localY, width: quartzRect.width, height: quartzRect.height)
+    }
+    /// Rotates `steps` front layers to the back of the stack (`steps = 2`: `[L0, L1, L2, L3] -> [L2, L3, L0, L1]`).
+    static func rotated(_ layers: [WindowLayer], by steps: Int) -> [WindowLayer] {
+        guard layers.count >= 2 else { return layers }
+        let normalized = ((steps % layers.count) + layers.count) % layers.count
+        guard normalized > 0 else { return layers }
+        return Array(layers[normalized...]) + Array(layers[..<normalized])
+    }
+
+    /// Rotates the front layer to the back of the stack (`[L0, L1, L2] -> [L1, L2, L0]`).
+    static func rotatedFrontToBack(_ layers: [WindowLayer]) -> [WindowLayer] {
+        rotated(layers, by: 1)
+    }
+
+    /// Rotates the back layer to the front of the stack (`[L1, L2, L0] -> [L0, L1, L2]`).
+    static func rotatedBackToFront(_ layers: [WindowLayer]) -> [WindowLayer] {
+        rotated(layers, by: -1)
+    }
 }
 
-/// Maintains short-lived directional swipe history so rapid swipes can step cleanly through
-/// multiple layers and reverse direction to pull a pushed layer right back.
-final class LayerSwipeSession {
-    private(set) var layers: [WindowLayer] = []
-    private(set) var currentIndex: Int = 0
-    private(set) var forwardDirection: SwipeDirection?
-    private var lastActivityTime: TimeInterval = 0
-    private var displayID: CGDirectDisplayID = 0
+/// Pure math for continuous multi-layer 3-finger scrubbing and magnetic detent snapping.
+enum LayerScrubMath {
+    static let defaultStepPoints: CGFloat = 220
 
-    let sessionTimeout: TimeInterval
-
-    init(sessionTimeout: TimeInterval = 4.5) {
-        self.sessionTimeout = sessionTimeout
-    }
-
-    func reset() {
-        layers = []
-        currentIndex = 0
-        forwardDirection = nil
-        lastActivityTime = 0
-        displayID = 0
-    }
-
-    /// Plans a swipe in `direction` against the current live layers on `displayID`.
-    /// Does not mutate `currentIndex` until `commitTransition` is called.
-    func planSwipe(
+    /// Maps horizontal drag points in `direction` into a continuous layer index `0...(layerCount - 1)`.
+    static func continuousProgress(
+        translationPoints: CGFloat,
         direction: SwipeDirection,
-        liveLayers: [WindowLayer],
-        displayID: CGDirectDisplayID,
-        now: TimeInterval
-    ) -> LayerPlanOutcome {
-        guard liveLayers.count >= 2 else {
-            reset()
-            return .unavailable
-        }
-
-        let isExpired = (now - lastActivityTime) > sessionTimeout
-        let differentDisplay = self.displayID != displayID
-        let liveSet = Set(liveLayers.flatMap(\.windowIDs))
-        let storedSet = Set(layers.flatMap(\.windowIDs))
-        let windowsChanged = storedSet != liveSet
-
-        if layers.isEmpty || isExpired || differentDisplay || windowsChanged {
-            // Start a fresh session anchored at the live front-to-back layers.
-            layers = liveLayers
-            currentIndex = 0
-            forwardDirection = nil
-            self.displayID = displayID
-        }
-
-        let fwd = forwardDirection ?? direction
-        let delta = (direction == fwd) ? 1 : -1
-        let targetIndex = currentIndex + delta
-
-        guard targetIndex >= 0 && targetIndex < layers.count else {
-            return .boundary(current: layers[currentIndex], totalLayers: layers.count)
-        }
-
-        return .transition(
-            outgoing: layers[currentIndex],
-            incoming: layers[targetIndex],
-            targetIndex: targetIndex,
-            totalLayers: layers.count,
-            isReturning: delta < 0
-        )
+        layerCount: Int,
+        stepPoints: CGFloat = defaultStepPoints
+    ) -> CGFloat {
+        guard layerCount >= 2, stepPoints > 0 else { return 0 }
+        let directed = translationPoints * CGFloat(direction.rawValue)
+        guard directed > 0 else { return 0 }
+        let maxIndex = CGFloat(layerCount - 1)
+        let raw = directed / stepPoints
+        return min(maxIndex, raw)
     }
 
-    func commitTransition(toIndex targetIndex: Int, direction: SwipeDirection, now: TimeInterval) {
-        guard targetIndex >= 0 && targetIndex < layers.count else { return }
-        if currentIndex == 0 && targetIndex > 0 {
-            forwardDirection = direction
+    /// Nearest integer layer index for haptic detent ticks while scrubbing.
+    static func detentIndex(for progress: CGFloat, layerCount: Int) -> Int {
+        guard layerCount >= 2 else { return 0 }
+        return min(layerCount - 1, max(0, Int(progress.rounded())))
+    }
+
+    /// Subtle magnetic detent curve: gently holds near 0 and 1, snaps briskly through the midpoint.
+    static func detentEasedFraction(_ t: CGFloat) -> CGFloat {
+        let x = min(1.0, max(0.0, t))
+        // Blend 45% linear + 55% smoothstep so finger tracking stays direct while detents feel snappy.
+        let smooth = x * x * (3.0 - 2.0 * x)
+        return 0.45 * x + 0.55 * smooth
+    }
+
+    /// Smoothstep helper for clean crossfade ramps.
+    static func smoothstep(edge0: CGFloat, edge1: CGFloat, x: CGFloat) -> CGFloat {
+        guard edge1 > edge0 else { return x >= edge1 ? 1 : 0 }
+        let t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Pure pose for the live card-deck tuck curve as a single layer advances across `eased` in `0...1`.
+    /// Phase A (`0..<swapPoint`): glides out in front of the stack while softly fading toward `minOpacity`.
+    /// Phase B (`swapPoint...1`): drops behind the remaining stack and glides home back to full opacity.
+    struct CardDeckPose: Equatable, Sendable {
+        let translationX: CGFloat
+        let scale: CGFloat
+        let opacity: Float
+        let isBehindStack: Bool
+    }
+
+    static let cardDeckSwapPoint: CGFloat = 0.55
+
+    static func cardDeckPose(
+        eased: CGFloat,
+        direction: SwipeDirection,
+        peakOffset: CGFloat = 260,
+        minScale: CGFloat = 0.96,
+        minOpacity: CGFloat = 0.35
+    ) -> CardDeckPose {
+        let x = min(1.0, max(0.0, eased))
+        let sign = CGFloat(direction.rawValue)
+        let swap = cardDeckSwapPoint
+        let maxShrink = 1.0 - minScale
+        let maxFade = 1.0 - minOpacity
+
+        if x < swap {
+            let u = x / swap
+            let outFrac = sin(u * (.pi * 0.5))
+            let fadeRamp = smoothstep(edge0: 0.20, edge1: swap, x: x)
+            return CardDeckPose(
+                translationX: sign * outFrac * peakOffset,
+                scale: 1.0 - maxShrink * outFrac,
+                opacity: Float(1.0 - maxFade * fadeRamp),
+                isBehindStack: false
+            )
+        } else {
+            let v = (x - swap) / (1.0 - swap)
+            let backFrac = cos(v * (.pi * 0.5))
+            let recoverRamp = smoothstep(edge0: swap, edge1: 1.0, x: x)
+            return CardDeckPose(
+                translationX: sign * backFrac * peakOffset,
+                scale: 1.0 - maxShrink * backFrac,
+                opacity: Float(minOpacity + maxFade * recoverRamp),
+                isBehindStack: true
+            )
         }
-        currentIndex = targetIndex
-        lastActivityTime = now
-        // If user returned all the way to layer 0, clear forwardDirection so next swipe can go either way.
-        if currentIndex == 0 {
-            forwardDirection = nil
+    }
+
+    /// Chooses the final target layer index on finger release using position + flick momentum.
+    static func targetIndexOnRelease(
+        progress: CGFloat,
+        velocityPointsPerSec: CGFloat,
+        direction: SwipeDirection,
+        layerCount: Int,
+        stepPoints: CGFloat = defaultStepPoints
+    ) -> Int {
+        guard layerCount >= 2, stepPoints > 0 else { return 0 }
+        let maxIndex = layerCount - 1
+        let directedVel = velocityPointsPerSec * CGFloat(direction.rawValue)
+
+        // Strong reversal flick snaps back toward the lower index cleanly.
+        if directedVel < -260 {
+            return max(0, Int(floor(progress)))
         }
+
+        // Quick forward flick advances at least 1 layer even on a short swipe.
+        if directedVel >= 280 && progress >= 0.14 {
+            let projected = progress + (directedVel * 0.14) / stepPoints
+            let snapped = Int(projected.rounded())
+            return min(maxIndex, max(Int(floor(progress)) + 1, snapped))
+        }
+
+        let projected = progress + (directedVel * 0.10) / stepPoints
+        return min(maxIndex, max(0, Int(projected.rounded())))
     }
 }
 

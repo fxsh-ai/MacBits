@@ -23,9 +23,9 @@ private func win(_ id: UInt32, _ owner: String, _ x: CGFloat, _ y: CGFloat, _ w:
 }
 
 private func testLayerPartitioning() {
-    // Side-by-side windows with slight 6px tiled border overlap stay on Layer 0.
-    let left = win(1, "Terminal", 0, 25, 720, 875)
-    let right = win(2, "Notes", 714, 25, 726, 875)
+    // Side-by-side windows with slight ~11% overlap stay grouped on Layer 0.
+    let left = win(1, "Terminal", 0, 25, 760, 875)
+    let right = win(2, "Notes", 680, 25, 760, 875)
     let fullBehind = win(3, "Chrome", 0, 25, 1440, 875)
     let deepLeft = win(4, "Slack", 0, 25, 700, 875)
     let deepRight = win(5, "Spotify", 740, 25, 700, 875)
@@ -46,111 +46,93 @@ private func testLayerPartitioning() {
     // Empty and single-window edge cases.
     check(WindowLayerEngine.partitionIntoLayers([]).isEmpty, "Empty input should produce no layers")
     check(WindowLayerEngine.partitionIntoLayers([a]).count == 1, "Single window should produce 1 layer")
+
+    // Quartz top-left -> local AppKit bottom-left coordinate conversion (primary and secondary display).
+    let primaryDisplay = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+    let winOnPrimary = CGRect(x: 484, y: 169, width: 760, height: 540)
+    let localPrimary = WindowLayerEngine.quartzToLocalAppKitFrame(winOnPrimary, inDisplayQuartzBounds: primaryDisplay)
+    check(localPrimary == CGRect(x: 484, y: 408, width: 760, height: 540), "Primary display Y-flip mismatch: \(localPrimary)")
+
+    let secondaryDisplay = CGRect(x: 1728, y: 0, width: 2560, height: 1440)
+    let winOnSecondary = CGRect(x: 1800, y: 50, width: 800, height: 600)
+    let localSecondary = WindowLayerEngine.quartzToLocalAppKitFrame(winOnSecondary, inDisplayQuartzBounds: secondaryDisplay)
+    check(localSecondary == CGRect(x: 72, y: 790, width: 800, height: 600), "Secondary display offset/Y-flip mismatch: \(localSecondary)")
+
+    // Stack rotation: sending front to back cycles through all layers without bouncing or running out.
+    let rot1 = WindowLayerEngine.rotatedFrontToBack(chainLayers)
+    let rot2 = WindowLayerEngine.rotatedFrontToBack(rot1)
+    let rot3 = WindowLayerEngine.rotatedFrontToBack(rot2)
+    check(rot1.map(\.windowIDs) == [[11], [12], [10]], "Rotate front-to-back once should put L0 at the back")
+    check(rot2.map(\.windowIDs) == [[12], [10], [11]], "Rotate front-to-back twice should put L1 at the back")
+    check(rot3.map(\.windowIDs) == [[10], [11], [12]], "Rotating N times should return cleanly to original order")
+    check(WindowLayerEngine.rotatedBackToFront(rot1).map(\.windowIDs) == [[10], [11], [12]], "Rotate back-to-front should invert front-to-back")
+    check(WindowLayerEngine.rotated(chainLayers, by: 2).map(\.windowIDs) == [[12], [10], [11]], "Multi-step rotation by 2 should move L0 and L1 behind L2")
+    check(WindowLayerEngine.rotated(chainLayers, by: 0).map(\.windowIDs) == [[10], [11], [12]], "Zero-step rotation should keep stack unchanged")
 }
 
-private func testLayerSwipeSession() {
-    let l0 = WindowLayer(depth: 0, windows: [win(1, "Chrome", 0, 0, 1200, 800)])
-    let l1 = WindowLayer(depth: 1, windows: [win(2, "Terminal", 0, 0, 1200, 800)])
-    let l2 = WindowLayer(depth: 2, windows: [win(3, "Finder", 0, 0, 1200, 800)])
-    let lNew = WindowLayer(depth: 0, windows: [win(99, "Preview", 0, 0, 1200, 800)])
-    let display: CGDirectDisplayID = 1
+private func testLayerScrubMath() {
+    // 1. Continuous progress scales linearly across multiple layers and clamps at last layer.
+    let p0 = LayerScrubMath.continuousProgress(translationPoints: 0, direction: .right, layerCount: 4, stepPoints: 140)
+    let p1 = LayerScrubMath.continuousProgress(translationPoints: 140, direction: .right, layerCount: 4, stepPoints: 140)
+    let p25 = LayerScrubMath.continuousProgress(translationPoints: 350, direction: .right, layerCount: 4, stepPoints: 140)
+    let pMax = LayerScrubMath.continuousProgress(translationPoints: 900, direction: .right, layerCount: 4, stepPoints: 140)
+    let pWrongWay = LayerScrubMath.continuousProgress(translationPoints: -100, direction: .right, layerCount: 4, stepPoints: 140)
+    let pLeft = LayerScrubMath.continuousProgress(translationPoints: -280, direction: .left, layerCount: 4, stepPoints: 140)
 
-    let session = LayerSwipeSession(sessionTimeout: 4.5)
+    check(abs(p0 - 0.0) < 0.001, "Zero drag should be progress 0")
+    check(abs(p1 - 1.0) < 0.001, "One step right should be progress 1.0")
+    check(abs(p25 - 2.5) < 0.001, "2.5 steps right should be progress 2.5")
+    check(abs(pMax - 3.0) < 0.001, "Progress must clamp at layerCount - 1")
+    check(abs(pWrongWay - 0.0) < 0.001, "Dragging backward past 0 must clamp to 0")
+    check(abs(pLeft - 2.0) < 0.001, "Two steps left should advance to progress 2.0")
 
-    // Cancelled swipe must not lock forwardDirection or advance index.
-    let cancelPlan = session.planSwipe(direction: .right, liveLayers: [l0, l1, l2], displayID: display, now: 10.0)
-    if case .transition(let out, let inc, let idx, _, let returning) = cancelPlan {
-        check(out == l0 && inc == l1 && idx == 1 && !returning, "Initial plan should transition L0 -> L1")
-    } else {
-        check(false, "Expected transition for initial plan")
-    }
-    check(session.currentIndex == 0 && session.forwardDirection == nil, "Uncommitted plan must not mutate session")
+    // 2. Detent index rounds cleanly across boundaries.
+    check(LayerScrubMath.detentIndex(for: 0.4, layerCount: 4) == 0, "0.4 should stay at detent 0")
+    check(LayerScrubMath.detentIndex(for: 0.6, layerCount: 4) == 1, "0.6 should snap to detent 1")
+    check(LayerScrubMath.detentIndex(for: 2.6, layerCount: 4) == 3, "2.6 should snap to detent 3")
 
-    // Now swipe LEFT first and commit -> locks forwardDirection = .left.
-    let leftPlan = session.planSwipe(direction: .left, liveLayers: [l0, l1, l2], displayID: display, now: 10.5)
-    if case .transition(let out, let inc, let idx, _, let returning) = leftPlan {
-        check(out == l0 && inc == l1 && idx == 1 && !returning, "First committed swipe left should advance L0 -> L1")
-        session.commitTransition(toIndex: idx, direction: .left, now: 10.6)
-    } else {
-        check(false, "Expected transition on first left swipe")
-    }
-
-    // Swiping LEFT again advances L1 -> L2.
-    let deeperPlan = session.planSwipe(direction: .left, liveLayers: [l1, l0, l2], displayID: display, now: 11.2)
-    if case .transition(let out, let inc, let idx, _, let returning) = deeperPlan {
-        check(out == l1 && inc == l2 && idx == 2 && !returning, "Second left swipe should advance L1 -> L2")
-        session.commitTransition(toIndex: idx, direction: .left, now: 11.3)
-    } else {
-        check(false, "Expected transition L1 -> L2")
-    }
-
-    // Swiping LEFT at bottom hits boundary.
-    let boundaryPlan = session.planSwipe(direction: .left, liveLayers: [l2, l1, l0], displayID: display, now: 12.0)
-    if case .boundary(let cur, let total) = boundaryPlan {
-        check(cur == l2 && total == 3, "Bottom swipe should hit boundary at L2")
-    } else {
-        check(false, "Expected boundary at bottom of stack")
-    }
-
-    // Reversing direction (RIGHT) pulls L1 back to front.
-    let backPlan1 = session.planSwipe(direction: .right, liveLayers: [l2, l1, l0], displayID: display, now: 12.5)
-    if case .transition(let out, let inc, let idx, _, let returning) = backPlan1 {
-        check(out == l2 && inc == l1 && idx == 1 && returning, "Reversing should return L2 -> L1")
-        session.commitTransition(toIndex: idx, direction: .right, now: 12.6)
-    } else {
-        check(false, "Expected returning transition L2 -> L1")
-    }
-
-    // Reversing again pulls L0 back and unlocks forwardDirection.
-    let backPlan2 = session.planSwipe(direction: .right, liveLayers: [l1, l2, l0], displayID: display, now: 13.0)
-    if case .transition(_, let inc, let idx, _, let returning) = backPlan2 {
-        check(inc == l0 && idx == 0 && returning, "Second reverse should return to L0")
-        session.commitTransition(toIndex: idx, direction: .right, now: 13.1)
-    } else {
-        check(false, "Expected returning transition to L0")
-    }
-    check(session.forwardDirection == nil, "Returning to layer 0 should unlock forwardDirection")
-
-    // After timeout expires, session re-anchors on live order so swiping the same direction flips the new front window behind.
-    let twoLayersAfterFlip = [l1, l0]
-    let freshPlan = session.planSwipe(direction: .left, liveLayers: twoLayersAfterFlip, displayID: display, now: 20.0)
-    if case .transition(let out, let inc, let idx, _, _) = freshPlan {
-        check(out == l1 && inc == l0 && idx == 1, "Expired session should re-anchor on live front layer")
-    } else {
-        check(false, "Expected fresh transition after session timeout")
-    }
-
-    // Window set changing mid-session resets the session cleanly.
-    session.commitTransition(toIndex: 1, direction: .left, now: 20.1)
-    let newSetPlan = session.planSwipe(direction: .right, liveLayers: [lNew, l1], displayID: display, now: 20.5)
-    if case .transition(let out, let inc, let idx, _, let returning) = newSetPlan {
-        check(out == lNew && inc == l1 && idx == 1 && !returning, "Changed window set must reset session to live front")
-    } else {
-        check(false, "Expected reset transition when window set changes")
-    }
-
-    // Committing a flushed fast flick before planning the second swipe must advance L1 -> L2, not re-plan L0 -> L1.
-    let rapidSession = LayerSwipeSession(sessionTimeout: 4.5)
-    let firstRapid = rapidSession.planSwipe(direction: .left, liveLayers: [l0, l1, l2], displayID: display, now: 30.0)
-    if case .transition(_, let inc1, let idx1, _, _) = firstRapid {
-        check(inc1 == l1 && idx1 == 1, "First rapid flick should target L1")
-        // Simulate flushPendingCommit() running at start of next .began before planSwipe:
-        rapidSession.commitTransition(toIndex: idx1, direction: .left, now: 30.05)
-    } else {
-        check(false, "Expected first rapid transition")
-    }
-    let secondRapid = rapidSession.planSwipe(direction: .left, liveLayers: [l1, l0, l2], displayID: display, now: 30.06)
-    if case .transition(let out2, let inc2, let idx2, _, let returning2) = secondRapid {
-        check(out2 == l1 && inc2 == l2 && idx2 == 2 && !returning2, "Second rapid flick after flush should advance L1 -> L2")
-    } else {
-        check(false, "Expected second rapid transition L1 -> L2")
-    }
-
-    // Single layer is unavailable.
+    // 3. Release target: short flick advances 1 layer, deep scrub lands on exact layer, backward flick snaps back.
     check(
-        session.planSwipe(direction: .right, liveLayers: [l0], displayID: display, now: 21.0) == .unavailable,
-        "Single layer must return unavailable"
+        LayerScrubMath.targetIndexOnRelease(progress: 0.35, velocityPointsPerSec: 450, direction: .right, layerCount: 4) == 1,
+        "Quick short flick right should advance to Layer 1"
     )
+    check(
+        LayerScrubMath.targetIndexOnRelease(progress: 2.1, velocityPointsPerSec: 20, direction: .right, layerCount: 4) == 2,
+        "Stopping at progress 2.1 should land on Layer 2"
+    )
+    check(
+        LayerScrubMath.targetIndexOnRelease(progress: 2.8, velocityPointsPerSec: 0, direction: .right, layerCount: 4) == 3,
+        "Stopping at progress 2.8 should land on Layer 3"
+    )
+    check(
+        LayerScrubMath.targetIndexOnRelease(progress: 1.7, velocityPointsPerSec: -400, direction: .right, layerCount: 4) == 1,
+        "Strong backward reversal flick at 1.7 should snap back to Layer 1"
+    )
+    check(
+        LayerScrubMath.targetIndexOnRelease(progress: 0.25, velocityPointsPerSec: 30, direction: .right, layerCount: 4) == 0,
+        "Tiny slow drag should return to Layer 0"
+    )
+
+    // 4. Magnetic detent curve endpoints & midpoint.
+    check(abs(LayerScrubMath.detentEasedFraction(0.0) - 0.0) < 0.001, "Detent curve at 0 must be 0")
+    check(abs(LayerScrubMath.detentEasedFraction(0.5) - 0.5) < 0.001, "Detent curve at 0.5 must be 0.5")
+    check(abs(LayerScrubMath.detentEasedFraction(1.0) - 1.0) < 0.001, "Detent curve at 1 must be 1")
+    check(LayerScrubMath.detentEasedFraction(0.15) < 0.15, "Detent curve should gently hold near 0")
+
+    // 5. Live card-deck tuck pose: continuous across Z-swap boundary, rests at 0/1, symmetric for left/right.
+    let cardStart = LayerScrubMath.cardDeckPose(eased: 0.0, direction: .right)
+    let cardBeforeSwap = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint - 0.0001, direction: .right)
+    let cardAtSwap = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: .right)
+    let cardEnd = LayerScrubMath.cardDeckPose(eased: 1.0, direction: .right)
+    let cardLeftPeak = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint, direction: .left)
+
+    check(abs(cardStart.translationX) < 0.001 && !cardStart.isBehindStack && abs(cardStart.opacity - 1.0) < 0.001, "Card starts in front at x=0 and full opacity")
+    check(!cardBeforeSwap.isBehindStack && cardAtSwap.isBehindStack, "Card must drop behind stack at swap point")
+    check(abs(cardBeforeSwap.translationX - cardAtSwap.translationX) < 0.5, "Card X must be continuous across Z-swap")
+    check(abs(cardBeforeSwap.scale - cardAtSwap.scale) < 0.001, "Card scale must be continuous across Z-swap")
+    check(abs(cardBeforeSwap.opacity - cardAtSwap.opacity) < 0.01 && cardAtSwap.opacity < 0.5, "Card opacity must dip continuously across Z-swap")
+    check(abs(cardEnd.translationX) < 0.001 && abs(cardEnd.scale - 1.0) < 0.001 && abs(cardEnd.opacity - 1.0) < 0.001 && cardEnd.isBehindStack, "Card must finish neatly at rest behind stack with full opacity")
+    check(abs(cardLeftPeak.translationX + cardAtSwap.translationX) < 0.001, "Card deck peak must be symmetric for left vs right")
 }
 
 private func threeFingers(_ x: Double, _ y: Double) -> [TouchSample] {
@@ -181,19 +163,21 @@ private func testThreeFingerRecognizer() {
         events.append(e)
     }
 
-    check(events.count >= 3, "Expected began, changed, and ended events; got \(events.count)")
-    if case .began(let dir, _) = events.first {
+    check(events.count >= 4, "Expected touchedDown, began, changed, and ended events; got \(events.count)")
+    check(events.first == .touchedDown, "First event on 3-finger touch must be .touchedDown for pre-capture")
+    if events.count > 1, case .began(let dir, let initialDelta) = events[1] {
         check(dir == .right, "Expected initial direction .right")
+        check(abs(initialDelta) < 0.0001, "began must anchor delta at 0 to avoid frame-1 jump; got \(initialDelta)")
     } else {
-        check(false, "First event must be .began")
+        check(false, "Second event must be .began")
     }
     if case .ended(let dx, let vx) = events.last {
-        check(dx > 0.20 && vx > 0.5, "Expected positive delta and velocity on release; got dx=\(dx), vx=\(vx)")
+        check(dx > 0.16 && vx > 0.5, "Expected positive anchored delta and velocity on release; got dx=\(dx), vx=\(vx)")
     } else {
         check(false, "Last event must be .ended")
     }
 
-    // 2. Vertical 3-finger Mission Control swipe must never emit began.
+    // 2. Vertical 3-finger Mission Control swipe must never emit began (cancels prewarm cleanly).
     var vertRec = HorizontalThreeFingerRecognizer()
     var vertEvents: [ThreeFingerSwipeEvent] = []
     for i in 0...6 {
@@ -203,7 +187,7 @@ private func testThreeFingerRecognizer() {
         }
     }
     if let e = vertRec.process(touches: [], timestamp: 0.12) { vertEvents.append(e) }
-    check(vertEvents.isEmpty, "Vertical 3-finger swipe must be ignored; got \(vertEvents)")
+    check(vertEvents == [.touchedDown, .cancelled], "Vertical 3-finger swipe must only touch down then cancel; got \(vertEvents)")
 
     // 3. Adding a 4th finger mid-swipe cancels immediately.
     var fourRec = HorizontalThreeFingerRecognizer()
@@ -223,7 +207,7 @@ private func testThreeFingerRecognizer() {
     let twoFingers = Array(threeFingers(0.56, 0.50).prefix(2))
     let lifted = liftRec.process(touches: twoFingers, timestamp: 0.05)
     if case .ended(let dx, _) = lifted {
-        check(dx > 0.10, "Dropping from 3 fingers to 2 mid-swipe should emit .ended")
+        check(dx > 0.08, "Dropping from 3 fingers to 2 mid-swipe should emit .ended; got dx=\(dx)")
     } else {
         check(false, "Expected .ended when lifting one finger mid-swipe, got \(String(describing: lifted))")
     }
@@ -252,16 +236,77 @@ private func testThreeFingerRecognizer() {
     check(rbHuge < 200 && rbHuge > rbSmall, "Rubber-band should be monotonic and bounded below dimension")
     check(abs(HorizontalThreeFingerRecognizer.rubberBand(-60) + HorizontalThreeFingerRecognizer.rubberBand(60)) < 0.0001, "Rubber-band must be symmetric")
 
-    // 5. MultitouchSupport ABI stride check.
+    // 5. 4-finger Space swipe landing (3 fingers briefly before 4th lands) must NOT lock into .began.
+    var spaceLandingRec = HorizontalThreeFingerRecognizer()
+    var spaceEvents: [ThreeFingerSwipeEvent] = []
+    if let e = spaceLandingRec.process(touches: threeFingers(0.40, 0.50), timestamp: 0.000) { spaceEvents.append(e) }
+    if let e = spaceLandingRec.process(touches: threeFingers(0.45, 0.50), timestamp: 0.010) { spaceEvents.append(e) }
+    var fourLanding = threeFingers(0.47, 0.50)
+    fourLanding.append(TouchSample(x: 0.55, y: 0.50, isTouching: true))
+    if let e = spaceLandingRec.process(touches: fourLanding, timestamp: 0.016) { spaceEvents.append(e) }
+    check(spaceEvents == [.touchedDown, .cancelled], "Rapid 3->4 finger landing must cancel without locking .began; got \(spaceEvents)")
+
+    // 6. isTracking gate: true ONLY during locked horizontal tracking.
+    var gateRec = HorizontalThreeFingerRecognizer()
+    check(!gateRec.isTracking, "Idle recognizer must not swallow gestures")
+    _ = gateRec.process(touches: threeFingers(0.40, 0.50), timestamp: 0.0)
+    check(!gateRec.isTracking, "Armed touch-down must not swallow before horizontal lock")
+    _ = gateRec.process(touches: threeFingers(0.45, 0.50), timestamp: 0.02)
+    check(gateRec.isTracking, "Horizontally locked swipe must activate gesture gate")
+    _ = gateRec.process(touches: [], timestamp: 0.04)
+    check(!gateRec.isTracking, "Releasing fingers must release gesture gate immediately")
+
+    // 7. MultitouchSupport ABI stride check.
     check(MemoryLayout<MTTouch>.stride == 96, "MTTouch stride must match macOS MultitouchSupport ABI (96 bytes)")
+}
+
+private func testWindowRaiserZOrderCheck() {
+    let order: [CGWindowID] = [20, 30, 40, 10]
+    check(
+        WindowRaiser.isWindow(20, aboveAllOf: [10], inOrder: order),
+        "Front window 20 should be confirmed above back window 10"
+    )
+    check(
+        WindowRaiser.isWindow(30, aboveAllOf: [40, 10], inOrder: order),
+        "Middle window 30 should be confirmed above 40 and 10"
+    )
+    check(
+        !WindowRaiser.isWindow(40, aboveAllOf: [30, 10], inOrder: order),
+        "Window 40 below 30 must not pass above-all check"
+    )
+    check(
+        !WindowRaiser.isWindow(99, aboveAllOf: [10], inOrder: order),
+        "Missing window ID must not pass above-all check"
+    )
+}
+
+private func testQuitAndDeleteParsing() {
+    check(
+        QuitAndDeleteTweak.extractOpenAppName(from: "The item “Spotify” can’t be moved to the Trash because it’s open.") == "Spotify",
+        "Should parse Finder curly-quote open-app alert"
+    )
+    check(
+        QuitAndDeleteTweak.extractOpenAppName(from: "\"Slack.app\" can't be moved to the Trash because it's open.") == "Slack.app",
+        "Should parse straight-quote open-app alert"
+    )
+    check(
+        QuitAndDeleteTweak.extractOpenAppName(from: "The operation can't be completed because the item “Discord” is in use.") == "Discord",
+        "Should parse in-use Finder alert"
+    )
+    check(
+        QuitAndDeleteTweak.extractOpenAppName(from: "Are you sure you want to empty the Trash?") == nil,
+        "Should ignore unrelated Finder alerts"
+    )
 }
 
 @main
 struct MacBitsTestRunner {
     static func main() {
         testLayerPartitioning()
-        testLayerSwipeSession()
+        testLayerScrubMath()
         testThreeFingerRecognizer()
+        testWindowRaiserZOrderCheck()
+        testQuitAndDeleteParsing()
         print("MacBits tests: \(passed) passed, \(failures) failed")
         if failures > 0 {
             exit(1)

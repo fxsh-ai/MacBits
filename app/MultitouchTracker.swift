@@ -41,6 +41,8 @@ struct TouchSample: Equatable, Sendable {
 }
 
 enum ThreeFingerSwipeEvent: Equatable, Sendable {
+    /// Emitted as soon as 3 fingers rest on the trackpad so snapshots can warm before horizontal motion locks.
+    case touchedDown
     case began(direction: SwipeDirection, normalizedDeltaX: Double)
     case changed(normalizedDeltaX: Double, normalizedVelocityX: Double)
     case ended(normalizedDeltaX: Double, normalizedVelocityX: Double)
@@ -52,7 +54,7 @@ enum ThreeFingerSwipeEvent: Equatable, Sendable {
 struct HorizontalThreeFingerRecognizer {
     private enum Phase {
         case idle
-        case armed(startX: Double, startY: Double, lastX: Double, lastTimestamp: Double)
+        case armed(startX: Double, startY: Double, armedTimestamp: Double, lastX: Double, lastTimestamp: Double)
         case tracking(
             startX: Double,
             lastX: Double,
@@ -67,15 +69,23 @@ struct HorizontalThreeFingerRecognizer {
     let lockDistanceX: Double
     let verticalRejectionRatio: Double
     let horizontalDominanceRatio: Double
+    let minHoldDuration: Double
 
     init(
-        lockDistanceX: Double = 0.022,
+        lockDistanceX: Double = 0.032,
         verticalRejectionRatio: Double = 0.90,
-        horizontalDominanceRatio: Double = 1.40
+        horizontalDominanceRatio: Double = 1.55,
+        minHoldDuration: Double = 0.018
     ) {
         self.lockDistanceX = lockDistanceX
         self.verticalRejectionRatio = verticalRejectionRatio
         self.horizontalDominanceRatio = horizontalDominanceRatio
+        self.minHoldDuration = minHoldDuration
+    }
+
+    var isTracking: Bool {
+        if case .tracking = phase { return true }
+        return false
     }
 
     mutating func reset() {
@@ -88,14 +98,22 @@ struct HorizontalThreeFingerRecognizer {
 
         // Four or more fingers: native Spaces / desktop gesture, cancel immediately.
         if count >= 4 {
-            let wasTracking: Bool
-            if case .tracking = phase { wasTracking = true } else { wasTracking = false }
+            let shouldCancel: Bool
+            switch phase {
+            case .armed, .tracking: shouldCancel = true
+            case .idle, .ignoredUntilRelease: shouldCancel = false
+            }
             phase = .ignoredUntilRelease
-            return wasTracking ? .cancelled : nil
+            return shouldCancel ? .cancelled : nil
         }
 
         if count == 0 {
-            let event = finishIfTracking()
+            let event: ThreeFingerSwipeEvent?
+            switch phase {
+            case .tracking: event = finishIfTracking()
+            case .armed: event = .cancelled
+            case .idle, .ignoredUntilRelease: event = nil
+            }
             phase = .idle
             return event
         }
@@ -108,7 +126,7 @@ struct HorizontalThreeFingerRecognizer {
                 return event
             case .armed:
                 phase = .idle
-                return nil
+                return .cancelled
             case .idle, .ignoredUntilRelease:
                 return nil
             }
@@ -123,38 +141,41 @@ struct HorizontalThreeFingerRecognizer {
             return nil
 
         case .idle:
-            phase = .armed(startX: cx, startY: cy, lastX: cx, lastTimestamp: timestamp)
-            return nil
+            phase = .armed(startX: cx, startY: cy, armedTimestamp: timestamp, lastX: cx, lastTimestamp: timestamp)
+            return .touchedDown
 
-        case .armed(let startX, let startY, _, _):
+        case .armed(let startX, let startY, let armedTimestamp, _, _):
             let dx = cx - startX
             let dy = cy - startY
             let absX = abs(dx)
             let absY = abs(dy)
             let dist = hypot(absX, absY)
 
-            if dist < 0.014 {
-                phase = .armed(startX: startX, startY: startY, lastX: cx, lastTimestamp: timestamp)
+            if dist < 0.012 {
+                phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastTimestamp: timestamp)
                 return nil
             }
 
-            if absY > absX * verticalRejectionRatio && absY >= 0.016 {
+            if absY > absX * verticalRejectionRatio && absY >= 0.015 {
                 phase = .ignoredUntilRelease
-                return nil
+                return .cancelled
             }
 
-            if absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio {
+            // Require a brief 3-finger hold so 4-finger Space swipes landing 1->2->3->4 never lock early.
+            let heldDuration = max(0, timestamp - armedTimestamp)
+            if heldDuration >= minHoldDuration && absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio {
                 let dir: SwipeDirection = dx >= 0 ? .right : .left
+                // Anchor drag origin at the lock point so layer motion begins smoothly from 0 with no frame-1 jump.
                 phase = .tracking(
-                    startX: startX,
+                    startX: cx,
                     lastX: cx,
                     lastTimestamp: timestamp,
                     smoothedVelocityX: 0
                 )
-                return .began(direction: dir, normalizedDeltaX: dx)
+                return .began(direction: dir, normalizedDeltaX: 0)
             }
 
-            phase = .armed(startX: startX, startY: startY, lastX: cx, lastTimestamp: timestamp)
+            phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastTimestamp: timestamp)
             return nil
 
         case .tracking(let startX, let lastX, let lastTimestamp, let prevVel):
@@ -185,9 +206,9 @@ struct HorizontalThreeFingerRecognizer {
         translationPoints: CGFloat,
         velocityPointsPerSec: CGFloat,
         initialDirection: SwipeDirection,
-        distanceThreshold: CGFloat = 115,
-        projectedThreshold: CGFloat = 145,
-        flickVelocityThreshold: CGFloat = 340
+        distanceThreshold: CGFloat = 90,
+        projectedThreshold: CGFloat = 125,
+        flickVelocityThreshold: CGFloat = 290
     ) -> Bool {
         let sign = CGFloat(initialDirection.rawValue)
         let directedTranslation = translationPoints * sign
@@ -232,16 +253,24 @@ private typealias MTDeviceStartFn = @convention(c) (MTDeviceRef, Int32) -> Int32
 private typealias MTDeviceStopFn = @convention(c) (MTDeviceRef) -> Int32
 
 private final class ActiveMultitouchBridge {
-    static let shared = ActiveMultitouchBridge()
-    private let lock = OSAllocatedUnfairLock<((([TouchSample], Double) -> Void)?)>(initialState: nil)
+    private struct State {
+        weak var tracker: MultitouchTracker?
+    }
 
-    func setHandler(_ handler: (([TouchSample], Double) -> Void)?) {
-        lock.withLock { $0 = handler }
+    static let shared = ActiveMultitouchBridge()
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let queue = DispatchQueue(label: "com.macbits.multitouch", qos: .userInteractive)
+
+    func setTracker(_ tracker: MultitouchTracker?) {
+        lock.withLock { $0.tracker = tracker }
     }
 
     func dispatch(touches: [TouchSample], timestamp: Double) {
-        let handler = lock.withLock { $0 }
-        handler?(touches, timestamp)
+        guard let tracker = lock.withLock({ $0.tracker }) else { return }
+        // Hop off MultitouchSupport's small-stack HID callback thread immediately.
+        queue.async {
+            tracker.handleSamples(touches, timestamp: timestamp)
+        }
     }
 }
 
@@ -325,9 +354,7 @@ final class MultitouchTracker {
             recognizer.reset()
         }
 
-        ActiveMultitouchBridge.shared.setHandler { [weak self] samples, timestamp in
-            self?.handleSamples(samples, timestamp: timestamp)
-        }
+        ActiveMultitouchBridge.shared.setTracker(self)
 
         attachDevices()
 
@@ -361,7 +388,7 @@ final class MultitouchTracker {
             screenChangeObserver = nil
         }
 
-        ActiveMultitouchBridge.shared.setHandler(nil)
+        ActiveMultitouchBridge.shared.setTracker(nil)
         detachDevices()
 
         recognizerLock.withLock {
@@ -423,7 +450,7 @@ final class MultitouchTracker {
         }
     }
 
-    private func handleSamples(_ samples: [TouchSample], timestamp: Double) {
+    fileprivate func handleSamples(_ samples: [TouchSample], timestamp: Double) {
         let event = recognizerLock.withLock {
             recognizer.process(touches: samples, timestamp: timestamp)
         }

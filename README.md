@@ -1,20 +1,22 @@
 # MacBits
 
-MacBits is a native macOS menu bar app for small, toggleable quality-of-life utilities.
+MacBits is a native macOS menu bar app for small, toggleable macOS utilities, with an optional visual app window for previews and setup.
 
-## Included utilities
+## Included bits
 
 ### 3-Finger Layer Swipe
-Swipe left or right with three fingers on the trackpad to push the front window layer behind the layer underneath it, bringing the next layer forward.
+Swipe left or right with three fingers on the trackpad to glide the front window layer aside and reveal the layer underneath.
 
-- **Layer grouping:** Side-by-side windows that do not overlap share a single layer and move together. Windows stacked behind them form deeper layers.
-- **Bidirectional browsing:** Swipe in either direction to start peeling layers away, continue in that direction to step deeper, and swipe the opposite way to pull the previous layer back to the front.
-- **Live animation:** Uses `ScreenCaptureKit` and CoreAnimation springs for a 120fps peel-and-tuck transition below the Dock and Menu Bar. Falls back to an instant Accessibility switch with a brief HUD when Screen Recording is not granted or Reduce Motion is enabled.
+- **Layer grouping:** Non-overlapping side-by-side windows share one layer and move together. Windows behind them form deeper layers.
+- **Bidirectional browsing:** Swipe either way to push layers aside, continue to step deeper, and swipe back to pull the previous layer forward.
+- **Live animation:** Pre-warms `ScreenCaptureKit` snapshots on 3-finger touch down and composites a 120fps CoreAnimation glide-away transition below the Dock and Menu Bar.
+
+### Quit & Delete
+Watches for Finder's "can't be moved to the Trash because it's open" alert and shows a floating **Quit & Delete** card directly below it to quit the app, dismiss the alert, and move the bundle to Trash in one click.
 
 ## Permissions
 
-- **Accessibility (required):** Reorders windows across apps.
-- **Screen Recording (optional):** Enables the live swipe animation.
+Grant **Accessibility** (required) and **Screen Recording** (for live swipe animation) inside the MacBits window. Once granted, the setup banner animates away automatically.
 
 If `build_app.sh` signs ad-hoc (no local code-signing identity), macOS ties TCC grants to the binary hash, so after rebuilding you may need to remove and re-add MacBits in Accessibility / Screen Recording Settings (or pass `MACBITS_SIGN_IDENTITY="Your Cert Name"`).
 
