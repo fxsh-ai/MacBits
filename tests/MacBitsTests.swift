@@ -414,6 +414,212 @@ private func testQuitAndDeleteParsing() {
     )
 }
 
+private func testMouseGestureProfileAndMath() {
+    let defaults = MouseGestureProfile.defaultProfile
+    let middle = defaults.binding(for: 2)
+    let back = defaults.binding(for: 3)
+    let forward = defaults.binding(for: 4)
+    check(middle?.click == .passThrough && middle?.drag == .trackpadFourFinger,
+          "Button 3 (index 2) default should pass through click and run 4-finger trackpad gestures on drag")
+    check(back?.click == .layerSwipeNext && back?.drag == .layerScrub,
+          "Button 4 (index 3) default should click to swipe 1 layer and hold+drag to scrub live layers")
+    check(forward?.needsInterception == false,
+          "Button 5 (index 4) default (passThrough + none) must bypass event interception")
+    check(middle?.needsInterception == true && back?.needsInterception == true,
+          "Middle and back defaults must intercept events")
+
+    // Button formatter and arbitrary extra button bounds (e.g. 6-button vertical mouse -> index 5).
+    check(!MouseButtonFormatter.isSupportedExtraButton(0) && !MouseButtonFormatter.isSupportedExtraButton(1),
+          "Left and right clicks must never be treated as extra buttons")
+    check(MouseButtonFormatter.isSupportedExtraButton(5) && MouseButtonFormatter.title(for: 5) == "Button 6",
+          "Button index 5 must be supported and labeled Button 6")
+
+    // Rebinding to an unused extra button (Button 6 / index 5) and collision swap.
+    var custom = defaults
+    custom.rebind(id: MouseGestureProfile.defaultMiddleID, to: 5)
+    check(custom.binding(for: 5)?.drag == .trackpadFourFinger && custom.binding(for: 2) == nil,
+          "Rebinding row to Button 6 (index 5) must move the rule to index 5")
+
+    custom.rebind(id: MouseGestureProfile.defaultMiddleID, to: 3)
+    check(custom.binding(for: 3)?.drag == .trackpadFourFinger && custom.binding(for: 5)?.drag == .layerScrub,
+          "Rebinding onto an already-used button must swap button numbers without losing either rule")
+
+    // Add new button deduplicates existing buttons and appends unseen buttons.
+    let existingID = custom.addOrFindBinding(for: 3)
+    check(existingID == MouseGestureProfile.defaultMiddleID && custom.bindings.count == 3,
+          "addOrFindBinding for an existing button must return existing row without duplicating")
+    let addedID = custom.addOrFindBinding(for: 6)
+    check(addedID != nil && custom.bindings.count == 4 && custom.binding(for: 6)?.click == .passThrough,
+          "addOrFindBinding for unseen Button 7 (index 6) must append a new default row")
+    if let addedID {
+        custom.removeBinding(id: addedID)
+    }
+    check(custom.bindings.count == 3, "removeBinding should remove the extra row")
+
+    custom.naturalHorizontalSwipe = false
+    if let encoded = MouseGestureTweak.encodeProfile(custom),
+       let decoded = MouseGestureTweak.decodeProfile(from: encoded) {
+        check(decoded == custom, "MouseGestureProfile JSON round-trip must preserve all bindings and flags")
+    } else {
+        check(false, "Failed to encode/decode MouseGestureProfile")
+    }
+
+    // Horizontal DockSwipe sign and scale math.
+    let screen = CGSize(width: 1440, height: 900)
+    let naturalLeft = DockSwipeMath.dockSwipeDelta(
+        axis: .horizontal, deltaX: -100, deltaY: 0, screenSize: screen, spaceCount: 3, naturalHorizontal: true
+    )
+    let reversedLeft = DockSwipeMath.dockSwipeDelta(
+        axis: .horizontal, deltaX: -100, deltaY: 0, screenSize: screen, spaceCount: 3, naturalHorizontal: false
+    )
+    check(naturalLeft > 0, "Natural horizontal drag left must produce positive pre-flip DockSwipe delta")
+    check(abs(naturalLeft + reversedLeft) < 0.0001, "Toggling naturalHorizontal must invert horizontal delta cleanly")
+
+    // Vertical DockSwipe sign: Up (deltaY < 0) -> Mission Control (< 0 pre-flip), Down (deltaY > 0) -> App Expose (> 0 pre-flip).
+    let upDelta = DockSwipeMath.dockSwipeDelta(
+        axis: .vertical, deltaX: 0, deltaY: -80, screenSize: screen, spaceCount: 3, naturalHorizontal: true
+    )
+    let downDelta = DockSwipeMath.dockSwipeDelta(
+        axis: .vertical, deltaX: 0, deltaY: 80, screenSize: screen, spaceCount: 3, naturalHorizontal: false
+    )
+    check(upDelta < 0 && downDelta > 0, "Vertical drag Up/Down signs must remain stable regardless of horizontal natural setting")
+
+    // Release cancellation: intentional pullback cancels, tiny physical button-release recoil does not.
+    check(!DockSwipeMath.shouldCancelOnRelease(accumPrimary: 80, peakPrimary: 80),
+          "Releasing at peak displacement should commit DockSwipe")
+    check(!DockSwipeMath.shouldCancelOnRelease(accumPrimary: 74, peakPrimary: 80),
+          "Small 6px mouse-button release recoil must NOT cancel a short DockSwipe")
+    check(DockSwipeMath.shouldCancelOnRelease(accumPrimary: 50, peakPrimary: 80),
+          "Intentional 30px pullback from peak must cancel DockSwipe")
+    check(DockSwipeMath.shouldCancelOnRelease(accumPrimary: 6, peakPrimary: 6),
+          "Tiny sub-threshold displacement should cancel DockSwipe")
+}
+
+private func testMouseGestureStateMachine() {
+    let profile = MouseGestureProfile.defaultProfile
+
+    // 1. Unconfigured Forward button (index 4) passes through completely untouched.
+    var sm = MouseGestureStateMachine()
+    let fwdDown = sm.handleMouseDown(buttonNumber: 4, profile: profile, timestamp: 1.0)
+    check(!fwdDown.consumeEvent && fwdDown.outputs.isEmpty && !sm.isActive,
+          "Unconfigured button must pass through mouseDown without activating state machine")
+    let fwdUp = sm.handleMouseUp(buttonNumber: 4, timestamp: 1.05)
+    check(!fwdUp.consumeEvent && fwdUp.outputs.isEmpty,
+          "Unconfigured button mouseUp must pass through")
+
+    // 2. Middle button (index 2) quick click (with slight hand jitter below threshold) -> passThrough click.
+    let midDown = sm.handleMouseDown(buttonNumber: 2, profile: profile, timestamp: 2.0)
+    check(midDown.consumeEvent && midDown.outputs.isEmpty && sm.isActive,
+          "Middle down must be consumed into pending state without prewarming layer swipe")
+    let midJitter = sm.handleMouseMoved(deltaX: 4, deltaY: -3, timestamp: 2.01)
+    check(midJitter.consumeEvent && midJitter.outputs.isEmpty,
+          "Sub-threshold mouse jitter while pending must not start a drag")
+    let midUp = sm.handleMouseUp(buttonNumber: 2, timestamp: 2.04)
+    check(midUp.consumeEvent && midUp.outputs == [.performClick(buttonNumber: 2, action: .passThrough)],
+          "Middle click release must emit passThrough click")
+    check(!sm.isActive, "State machine must return to idle after click")
+
+    // 3. Middle button hold + drag left -> horizontal DockSwipe began/changed/ended (commit).
+    _ = sm.handleMouseDown(buttonNumber: 2, profile: profile, timestamp: 3.0)
+    let hBegan = sm.handleMouseMoved(deltaX: -14, deltaY: 2, timestamp: 3.02)
+    check(hBegan.outputs == [.dockSwipeBegan(axis: .horizontal, deltaX: -14, deltaY: 2)],
+          "Middle drag left past threshold must lock horizontal DockSwipe; got \(hBegan.outputs)")
+    let hChanged = sm.handleMouseMoved(deltaX: -30, deltaY: 5, timestamp: 3.04)
+    check(hChanged.outputs == [.dockSwipeChanged(axis: .horizontal, deltaX: -30, deltaY: 5)],
+          "Horizontal DockSwipe must stream subsequent deltas")
+    let hEnded = sm.handleMouseUp(buttonNumber: 2, timestamp: 3.06)
+    check(hEnded.outputs == [.dockSwipeEnded(axis: .horizontal, cancelled: false)],
+          "Releasing after dragging left must commit horizontal DockSwipe")
+
+    // 4. Middle button hold + drag up: tiny 4px button recoil commits; intentional 30px pullback cancels.
+    _ = sm.handleMouseDown(buttonNumber: 2, profile: profile, timestamp: 4.0)
+    let vBegan = sm.handleMouseMoved(deltaX: 2, deltaY: -45, timestamp: 4.02)
+    check(vBegan.outputs == [.dockSwipeBegan(axis: .vertical, deltaX: 2, deltaY: -45)],
+          "Middle drag up must lock vertical DockSwipe for Mission Control")
+    _ = sm.handleMouseMoved(deltaX: 0, deltaY: 4, timestamp: 4.04)
+    let vRecoilCommit = sm.handleMouseUp(buttonNumber: 2, timestamp: 4.06)
+    check(vRecoilCommit.outputs == [.dockSwipeEnded(axis: .vertical, cancelled: false)],
+          "Tiny 4px button-release recoil on short drag must still commit DockSwipe")
+
+    _ = sm.handleMouseDown(buttonNumber: 2, profile: profile, timestamp: 4.2)
+    _ = sm.handleMouseMoved(deltaX: 0, deltaY: -60, timestamp: 4.22)
+    _ = sm.handleMouseMoved(deltaX: 0, deltaY: 32, timestamp: 4.24)
+    let vCancelled = sm.handleMouseUp(buttonNumber: 2, timestamp: 4.26)
+    check(vCancelled.outputs == [.dockSwipeEnded(axis: .vertical, cancelled: true)],
+          "Intentional 32px vertical pullback before release must end with cancelled=true")
+
+    // 5. Back button (index 3) click -> prewarms on down, triggers Layer Swipe (Next) on release without cancelling prewarm.
+    let backDown = sm.handleMouseDown(buttonNumber: 3, profile: profile, timestamp: 5.0)
+    check(backDown.consumeEvent && backDown.outputs == [.prewarmLayerSwipe],
+          "Back down must prewarm LayerSwipe immediately")
+    let backClickUp = sm.handleMouseUp(buttonNumber: 3, timestamp: 5.05)
+    check(backClickUp.outputs == [.performClick(buttonNumber: 3, action: .layerSwipeNext)],
+          "Back quick click must trigger Layer Swipe (Next) while keeping prewarm alive")
+
+    // 6. Back button hold + drag right -> live Layer Scrub began/changed/ended with velocity.
+    _ = sm.handleMouseDown(buttonNumber: 3, profile: profile, timestamp: 6.0)
+    let scrubBegan = sm.handleMouseMoved(deltaX: 12, deltaY: 1, timestamp: 6.02)
+    check(scrubBegan.outputs == [.layerScrubBegan(direction: .right)],
+          "Back drag right must begin live layer scrub")
+    let expectedScaled = 60 * sm.layerScrubGain
+    let scrubMove = sm.handleMouseMoved(deltaX: 60, deltaY: 0, timestamp: 6.04)
+    if case .layerScrubChanged(let tx, let vx) = scrubMove.outputs.first {
+        check(abs(tx - expectedScaled) < 0.001 && vx > 100, "Layer scrub must report scaled translation and positive velocity; got tx=\(tx), vx=\(vx)")
+    } else {
+        check(false, "Expected layerScrubChanged, got \(scrubMove.outputs)")
+    }
+    let scrubEnd = sm.handleMouseUp(buttonNumber: 3, timestamp: 6.06)
+    if case .layerScrubEnded(let tx, let vx) = scrubEnd.outputs.first {
+        check(abs(tx - expectedScaled) < 0.001 && vx > 100, "Layer scrub end must carry final translation and velocity")
+    } else {
+        check(false, "Expected layerScrubEnded, got \(scrubEnd.outputs)")
+    }
+
+    // 6b. Short flick with tiny 2px thumb-release recoil preserves forward flick velocity.
+    _ = sm.handleMouseDown(buttonNumber: 3, profile: profile, timestamp: 6.2)
+    _ = sm.handleMouseMoved(deltaX: 14, deltaY: 0, timestamp: 6.215)
+    _ = sm.handleMouseMoved(deltaX: 35, deltaY: 0, timestamp: 6.235)
+    _ = sm.handleMouseMoved(deltaX: -2, deltaY: 0, timestamp: 6.245)
+    let recoilEnd = sm.handleMouseUp(buttonNumber: 3, timestamp: 6.250)
+    if case .layerScrubEnded(_, let vx) = recoilEnd.outputs.first {
+        check(vx > 240, "Tiny 2px button-release recoil must not kill short flick velocity; got vx=\(vx)")
+    } else {
+        check(false, "Expected layerScrubEnded after short flick with recoil")
+    }
+
+    // 7. Arbitrary 6th button (index 5, e.g. vertical mouse scroll-wheel click) works identically once bound.
+    var sixButtonProfile = profile
+    sixButtonProfile.rebind(id: MouseGestureProfile.defaultMiddleID, to: 5)
+    let b6Down = sm.handleMouseDown(buttonNumber: 5, profile: sixButtonProfile, timestamp: 6.5)
+    check(b6Down.consumeEvent && sm.isActive, "Rebound Button 6 (index 5) must be intercepted")
+    let b6Drag = sm.handleMouseMoved(deltaX: 0, deltaY: -18, timestamp: 6.52)
+    check(b6Drag.outputs == [.dockSwipeBegan(axis: .vertical, deltaX: 0, deltaY: -18)],
+          "Rebound Button 6 drag up must trigger vertical DockSwipe")
+    let b6Up = sm.handleMouseUp(buttonNumber: 5, timestamp: 6.55)
+    check(b6Up.outputs == [.dockSwipeEnded(axis: .vertical, cancelled: false)],
+          "Releasing rebound Button 6 must commit vertical DockSwipe")
+
+    // 8. Single-axis drag mode ignores orthogonal movement until primary axis crosses threshold.
+    var singleAxisProfile = profile
+    if let idx = singleAxisProfile.bindings.firstIndex(where: { $0.buttonNumber == 4 }) {
+        singleAxisProfile.bindings[idx].click = .disabled
+        singleAxisProfile.bindings[idx].drag = .spacesHorizontal
+    }
+    _ = sm.handleMouseDown(buttonNumber: 4, profile: singleAxisProfile, timestamp: 7.0)
+    let vertOnly = sm.handleMouseMoved(deltaX: 2, deltaY: 40, timestamp: 7.02)
+    check(vertOnly.outputs.isEmpty, "spacesHorizontal must ignore pure vertical drag")
+    let disabledClick = sm.handleMouseUp(buttonNumber: 4, timestamp: 7.04)
+    check(disabledClick.consumeEvent && disabledClick.outputs.isEmpty,
+          "Disabled click action must consume release without emitting performClick")
+
+    // 9. Mid-drag cancel() cleanly tears down active gesture.
+    _ = sm.handleMouseDown(buttonNumber: 3, profile: profile, timestamp: 8.0)
+    _ = sm.handleMouseMoved(deltaX: -14, deltaY: 0, timestamp: 8.02)
+    let cancelledOutputs = sm.cancel()
+    check(cancelledOutputs == [.layerScrubCancelled] && !sm.isActive,
+          "cancel() during layer scrub must emit layerScrubCancelled and reset to idle")
+}
+
 @main
 struct MacBitsTestRunner {
     static func main() {
@@ -422,6 +628,8 @@ struct MacBitsTestRunner {
         testThreeFingerRecognizer()
         testWindowRaiserZOrderCheck()
         testQuitAndDeleteParsing()
+        testMouseGestureProfileAndMath()
+        testMouseGestureStateMachine()
         print("MacBits tests: \(passed) passed, \(failures) failed")
         if failures > 0 {
             exit(1)

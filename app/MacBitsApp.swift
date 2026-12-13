@@ -29,14 +29,23 @@ final class LoginItemController: ObservableObject {
 
 @MainActor
 final class MacBitsAppDelegate: NSObject, NSApplicationDelegate {
-    let layerSwipe = LayerSwipeTweak()
+    let layerSwipe: LayerSwipeTweak
+    let mouseGestures: MouseGestureTweak
     let quitAndDelete = QuitAndDeleteTweak()
     let loginItem = LoginItemController()
     let windowController = MacBitsWindowController()
 
+    override init() {
+        let swipe = LayerSwipeTweak()
+        self.layerSwipe = swipe
+        self.mouseGestures = MouseGestureTweak(layerSwipe: swipe)
+        super.init()
+    }
+
     func openMainWindow() {
         windowController.show(
             layerSwipe: layerSwipe,
+            mouseGestures: mouseGestures,
             quitAndDelete: quitAndDelete,
             loginItem: loginItem
         )
@@ -58,6 +67,7 @@ struct MacBitsApp: App {
         MenuBarExtra {
             MacBitsMenuView(
                 layerSwipe: appDelegate.layerSwipe,
+                mouseGestures: appDelegate.mouseGestures,
                 quitAndDelete: appDelegate.quitAndDelete,
                 loginItem: appDelegate.loginItem,
                 onOpenApp: { appDelegate.openMainWindow() }
@@ -65,6 +75,7 @@ struct MacBitsApp: App {
         } label: {
             MacBitsMenuIcon(
                 layerSwipe: appDelegate.layerSwipe,
+                mouseGestures: appDelegate.mouseGestures,
                 quitAndDelete: appDelegate.quitAndDelete
             )
         }
@@ -74,22 +85,24 @@ struct MacBitsApp: App {
 
 private struct MacBitsMenuIcon: View {
     @ObservedObject var layerSwipe: LayerSwipeTweak
+    @ObservedObject var mouseGestures: MouseGestureTweak
     @ObservedObject var quitAndDelete: QuitAndDeleteTweak
 
     var body: some View {
-        let active = layerSwipe.isEnabled || quitAndDelete.isEnabled
+        let active = layerSwipe.isEnabled || mouseGestures.isEnabled || quitAndDelete.isEnabled
         Image(systemName: active ? "square.3.layers.3d.top.filled" : "square.3.layers.3d")
     }
 }
 
 struct MacBitsMenuView: View {
     @ObservedObject var layerSwipe: LayerSwipeTweak
+    @ObservedObject var mouseGestures: MouseGestureTweak
     @ObservedObject var quitAndDelete: QuitAndDeleteTweak
     @ObservedObject var loginItem: LoginItemController
     let onOpenApp: () -> Void
 
     private var anyBitEnabled: Bool {
-        layerSwipe.isEnabled || quitAndDelete.isEnabled
+        layerSwipe.isEnabled || mouseGestures.isEnabled || quitAndDelete.isEnabled
     }
 
     var body: some View {
@@ -101,6 +114,7 @@ struct MacBitsMenuView: View {
                 Button(anyBitEnabled ? "Disable All" : "Enable All") {
                     let target = !anyBitEnabled
                     layerSwipe.isEnabled = target
+                    mouseGestures.isEnabled = target
                     quitAndDelete.isEnabled = target
                 }
                 .buttonStyle(.borderless)
@@ -111,6 +125,7 @@ struct MacBitsMenuView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 toggleRow("3-Finger Layer Swipe", isOn: $layerSwipe.isEnabled)
+                toggleRow("Mouse Gestures", isOn: $mouseGestures.isEnabled)
                 toggleRow("Quit & Delete", isOn: $quitAndDelete.isEnabled)
             }
 
@@ -138,6 +153,7 @@ struct MacBitsMenuView: View {
         .frame(width: 228)
         .onAppear {
             layerSwipe.refreshStatus()
+            mouseGestures.refreshStatus()
             loginItem.refresh()
         }
     }

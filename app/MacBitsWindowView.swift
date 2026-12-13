@@ -8,7 +8,12 @@ import SwiftUI
 final class MacBitsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
-    func show(layerSwipe: LayerSwipeTweak, quitAndDelete: QuitAndDeleteTweak, loginItem: LoginItemController) {
+    func show(
+        layerSwipe: LayerSwipeTweak,
+        mouseGestures: MouseGestureTweak,
+        quitAndDelete: QuitAndDeleteTweak,
+        loginItem: LoginItemController
+    ) {
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -17,13 +22,14 @@ final class MacBitsWindowController: NSObject, NSWindowDelegate {
 
         let rootView = MacBitsWindowView(
             layerSwipe: layerSwipe,
+            mouseGestures: mouseGestures,
             quitAndDelete: quitAndDelete,
             loginItem: loginItem
         )
         let hosting = NSHostingView(rootView: rootView)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 910),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -49,6 +55,7 @@ final class MacBitsWindowController: NSObject, NSWindowDelegate {
 
 struct MacBitsWindowView: View {
     @ObservedObject var layerSwipe: LayerSwipeTweak
+    @ObservedObject var mouseGestures: MouseGestureTweak
     @ObservedObject var quitAndDelete: QuitAndDeleteTweak
     @ObservedObject var loginItem: LoginItemController
 
@@ -62,7 +69,7 @@ struct MacBitsWindowView: View {
     }
 
     private var anyBitEnabled: Bool {
-        layerSwipe.isEnabled || quitAndDelete.isEnabled
+        layerSwipe.isEnabled || mouseGestures.isEnabled || quitAndDelete.isEnabled
     }
 
     var body: some View {
@@ -83,16 +90,22 @@ struct MacBitsWindowView: View {
                     quitAndDeleteCard
                 }
 
+                MouseGesturesCardView(
+                    mouseGestures: mouseGestures,
+                    accessibilityGranted: layerSwipe.accessibilityGranted
+                )
+
                 footerBar
             }
             .padding(.horizontal, 24)
             .padding(.top, 34)
             .padding(.bottom, 22)
         }
-        .frame(minWidth: 740, minHeight: 500)
+        .frame(minWidth: 740, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             layerSwipe.refreshStatus()
+            mouseGestures.refreshStatus()
             loginItem.refresh()
             showPermissionBanner = !allPermissionsGranted
             startPermissionPollingIfNeeded()
@@ -126,6 +139,7 @@ struct MacBitsWindowView: View {
             Button(anyBitEnabled ? "Disable All" : "Enable All") {
                 let target = !anyBitEnabled
                 layerSwipe.isEnabled = target
+                mouseGestures.isEnabled = target
                 quitAndDelete.isEnabled = target
             }
             .controlSize(.regular)
@@ -161,7 +175,7 @@ struct MacBitsWindowView: View {
                     if !layerSwipe.accessibilityGranted {
                         permissionPill(
                             title: "Accessibility",
-                            detail: "Needed to reorder windows and detect Finder alerts",
+                            detail: "Needed for window layers, mouse gestures, and Finder alerts",
                             actionTitle: "Grant"
                         ) {
                             layerSwipe.requestAccessibility()
@@ -374,6 +388,7 @@ struct MacBitsWindowView: View {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { _ in
             Task { @MainActor in
                 layerSwipe.refreshStatus()
+                mouseGestures.refreshStatus()
             }
         }
     }

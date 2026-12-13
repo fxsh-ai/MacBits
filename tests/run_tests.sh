@@ -22,9 +22,16 @@ swiftc \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework QuartzCore \
+  -framework ScreenCaptureKit \
   "$ROOT_DIR/app/WindowLayers.swift" \
   "$ROOT_DIR/app/WindowRaiser.swift" \
   "$ROOT_DIR/app/MultitouchTracker.swift" \
+  "$ROOT_DIR/app/LayerSwipeAnimator.swift" \
+  "$ROOT_DIR/app/LayerSwipeTweak.swift" \
+  "$ROOT_DIR/app/MouseGestureConfig.swift" \
+  "$ROOT_DIR/app/DockSwipeSynthesizer.swift" \
+  "$ROOT_DIR/app/MouseGestureTweak.swift" \
   "$ROOT_DIR/app/QuitAndDeleteTweak.swift" \
   "$ROOT_DIR/tests/MacBitsTests.swift" \
   -o "$TEST_BIN"

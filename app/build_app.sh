@@ -7,6 +7,22 @@ BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_DIR="${HOME}/Applications/${APP_NAME}.app"
 
+INSTALL=false
+UNIVERSAL=false
+RELEASE=false
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=true ;;
+    --universal) UNIVERSAL=true ;;
+    --release) RELEASE=true ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      echo "Usage: $0 [--install] [--universal] [--release]" >&2
+      exit 1
+      ;;
+  esac
+done
+
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 SDK_FLAGS=()
@@ -16,27 +32,50 @@ elif [[ ! -d "/Applications/Xcode.app" && -d "/Library/Developer/CommandLineTool
   SDK_FLAGS=(-sdk /Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk)
 fi
 
-swiftc \
-  -O \
-  -parse-as-library \
-  "${SDK_FLAGS[@]}" \
-  -target arm64-apple-macosx14.0 \
-  -framework SwiftUI \
-  -framework AppKit \
-  -framework ApplicationServices \
-  -framework CoreGraphics \
-  -framework QuartzCore \
-  -framework ScreenCaptureKit \
-  -framework ServiceManagement \
-  "$ROOT_DIR/app/WindowLayers.swift" \
-  "$ROOT_DIR/app/MultitouchTracker.swift" \
-  "$ROOT_DIR/app/WindowRaiser.swift" \
-  "$ROOT_DIR/app/LayerSwipeAnimator.swift" \
-  "$ROOT_DIR/app/LayerSwipeTweak.swift" \
-  "$ROOT_DIR/app/QuitAndDeleteTweak.swift" \
-  "$ROOT_DIR/app/MacBitsWindowView.swift" \
-  "$ROOT_DIR/app/MacBitsApp.swift" \
-  -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+SWIFT_FILES=(
+  "$ROOT_DIR/app/WindowLayers.swift"
+  "$ROOT_DIR/app/MultitouchTracker.swift"
+  "$ROOT_DIR/app/WindowRaiser.swift"
+  "$ROOT_DIR/app/LayerSwipeAnimator.swift"
+  "$ROOT_DIR/app/LayerSwipeTweak.swift"
+  "$ROOT_DIR/app/MouseGestureConfig.swift"
+  "$ROOT_DIR/app/DockSwipeSynthesizer.swift"
+  "$ROOT_DIR/app/MouseGestureTweak.swift"
+  "$ROOT_DIR/app/MouseGesturesCardView.swift"
+  "$ROOT_DIR/app/QuitAndDeleteTweak.swift"
+  "$ROOT_DIR/app/MacBitsWindowView.swift"
+  "$ROOT_DIR/app/MacBitsApp.swift"
+)
+
+compile_arch() {
+  local arch="$1"
+  local out_bin="$2"
+  swiftc \
+    -O \
+    -parse-as-library \
+    "${SDK_FLAGS[@]}" \
+    -target "${arch}-apple-macosx14.0" \
+    -framework SwiftUI \
+    -framework AppKit \
+    -framework ApplicationServices \
+    -framework CoreGraphics \
+    -framework QuartzCore \
+    -framework ScreenCaptureKit \
+    -framework ServiceManagement \
+    "${SWIFT_FILES[@]}" \
+    -o "$out_bin"
+}
+
+if [[ "$UNIVERSAL" == true ]]; then
+  compile_arch "arm64" "$BUILD_DIR/${APP_NAME}-arm64"
+  compile_arch "x86_64" "$BUILD_DIR/${APP_NAME}-x86_64"
+  lipo -create "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64" \
+    -output "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+  rm -f "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64"
+else
+  HOST_ARCH="$(uname -m)"
+  compile_arch "$HOST_ARCH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+fi
 
 ICON_SRC="$ROOT_DIR/app/icon-1024.png"
 if [[ -f "$ICON_SRC" ]]; then
@@ -97,7 +136,14 @@ else
   codesign --force --sign - "$APP_BUNDLE"
 fi
 
-if [[ "${1:-}" == "--install" ]]; then
+if [[ "$RELEASE" == true ]]; then
+  RELEASE_ZIP="$BUILD_DIR/${APP_NAME}-macos.zip"
+  rm -f "$RELEASE_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$RELEASE_ZIP"
+  echo "Packaged $RELEASE_ZIP"
+fi
+
+if [[ "$INSTALL" == true ]]; then
   mkdir -p "${HOME}/Applications"
   if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
     pkill -x "$APP_NAME" || true
@@ -108,6 +154,6 @@ if [[ "${1:-}" == "--install" ]]; then
   fi
   ditto "$APP_BUNDLE" "$INSTALL_DIR"
   echo "Installed $INSTALL_DIR"
-else
+elif [[ "$RELEASE" != true ]]; then
   echo "Built $APP_BUNDLE"
 fi

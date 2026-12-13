@@ -40,6 +40,7 @@ final class LayerSwipeTweak: ObservableObject {
     private var activeScreenWidth: CGFloat = 1440
     private var queuedRapidDirections: [SwipeDirection] = []
     private var busySwipeDirection: SwipeDirection?
+    private var prewarmedExternal: (displayID: CGDirectDisplayID, screen: NSScreen, layers: [WindowLayer], timestamp: CFTimeInterval)?
 
     init() {
         let defaults = UserDefaults.standard
@@ -221,6 +222,7 @@ final class LayerSwipeTweak: ObservableObject {
     // MARK: - External Gesture Entry Points (Mouse Gestures)
 
     func prewarmExternalGesture() {
+        prewarmedExternal = nil
         guard !animator.isBusy else { return }
         animator.flushPendingCommit()
         guard WindowRaiser.isAccessibilityGranted() else { return }
@@ -230,6 +232,7 @@ final class LayerSwipeTweak: ObservableObject {
         currentLayerCount = liveLayers.count
         guard liveLayers.count >= 2 else { return }
 
+        prewarmedExternal = (displayID: displayID, screen: screen, layers: liveLayers, timestamp: CACurrentMediaTime())
         animator.prewarmScene(
             screen: screen,
             displayID: displayID,
@@ -239,19 +242,39 @@ final class LayerSwipeTweak: ObservableObject {
     }
 
     func cancelExternalPrewarm() {
+        prewarmedExternal = nil
         animator.clearPrewarm()
     }
 
     func beginExternalScrub(direction: SwipeDirection) {
-        guard !animator.isBusy else { return }
+        let cached = prewarmedExternal
+        prewarmedExternal = nil
+
+        if animator.isBusy {
+            busySwipeDirection = direction
+            return
+        }
+        queuedRapidDirections.removeAll()
+        busySwipeDirection = nil
         animator.flushPendingCommit()
         guard WindowRaiser.isAccessibilityGranted() else {
             accessibilityGranted = false
             return
         }
-        guard let screen = LiveWindowInspector.activeScreen() else { return }
-        let displayID = LiveWindowInspector.displayID(for: screen)
-        let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+
+        let screen: NSScreen
+        let displayID: CGDirectDisplayID
+        let liveLayers: [WindowLayer]
+        if let cached, CACurrentMediaTime() - cached.timestamp < 0.4 {
+            screen = cached.screen
+            displayID = cached.displayID
+            liveLayers = cached.layers
+        } else {
+            guard let activeScreen = LiveWindowInspector.activeScreen() else { return }
+            screen = activeScreen
+            displayID = LiveWindowInspector.displayID(for: activeScreen)
+            liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+        }
         currentLayerCount = liveLayers.count
         guard liveLayers.count >= 2 else {
             animator.clearPrewarm()
@@ -277,26 +300,53 @@ final class LayerSwipeTweak: ObservableObject {
     }
 
     func endExternalScrub(translationPoints: CGFloat, velocityPointsPerSec: CGFloat) {
+        if let queuedDir = busySwipeDirection {
+            busySwipeDirection = nil
+            let dir: SwipeDirection = abs(translationPoints) >= 12
+                ? (translationPoints >= 0 ? .right : .left)
+                : queuedDir
+            enqueueRapidSwipe(dir)
+            return
+        }
         guard activeLayers.count >= 2 else { return }
         activeLayers = []
         animator.end(translationX: translationPoints, velocityX: velocityPointsPerSec)
     }
 
     func cancelExternalScrub() {
+        prewarmedExternal = nil
         activeLayers = []
+        busySwipeDirection = nil
         animator.cancel()
     }
 
     func triggerSingleLayerSwipe(direction: SwipeDirection = .right) {
-        guard !animator.isBusy else { return }
+        let cached = prewarmedExternal
+        prewarmedExternal = nil
+
+        if animator.isBusy {
+            enqueueRapidSwipe(direction)
+            return
+        }
         animator.flushPendingCommit()
         guard WindowRaiser.isAccessibilityGranted() else {
             accessibilityGranted = false
             return
         }
-        guard let screen = LiveWindowInspector.activeScreen() else { return }
-        let displayID = LiveWindowInspector.displayID(for: screen)
-        let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+
+        let screen: NSScreen
+        let displayID: CGDirectDisplayID
+        let liveLayers: [WindowLayer]
+        if let cached, CACurrentMediaTime() - cached.timestamp < 0.4 {
+            screen = cached.screen
+            displayID = cached.displayID
+            liveLayers = cached.layers
+        } else {
+            guard let activeScreen = LiveWindowInspector.activeScreen() else { return }
+            screen = activeScreen
+            displayID = LiveWindowInspector.displayID(for: activeScreen)
+            liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+        }
         currentLayerCount = liveLayers.count
         guard liveLayers.count >= 2 else {
             animator.clearPrewarm()
@@ -314,8 +364,8 @@ final class LayerSwipeTweak: ObservableObject {
             useLiveAnimation: useLiveAnimation
         )
         let sign = CGFloat(direction.rawValue)
-        // Progress ~0.59 + velocity projection ~0.27 -> always snaps cleanly to exactly 1 layer.
-        animator.end(translationX: sign * 130, velocityX: sign * 420)
+        // Progress ~0.23 (< 0.35) + crisp flick velocity -> uses the full smooth 0.24s glide for 1 layer.
+        animator.end(translationX: sign * 50, velocityX: sign * 340)
     }
 
     func triggerPreviousLayerSwipe() {
