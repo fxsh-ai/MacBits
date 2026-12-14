@@ -56,7 +56,16 @@ enum ThreeFingerSwipeEvent: Equatable, Sendable {
 struct HorizontalThreeFingerRecognizer {
     private enum Phase {
         case idle
-        case armed(startX: Double, startY: Double, armedTimestamp: Double, lastX: Double, lastY: Double, lastTimestamp: Double)
+        case armed(
+            startX: Double,
+            startY: Double,
+            armedTimestamp: Double,
+            lastX: Double,
+            lastY: Double,
+            lastTimestamp: Double,
+            recentVelocityX: Double,
+            dropTimestamp: Double?
+        )
         case tracking(
             startX: Double,
             lastX: Double,
@@ -70,19 +79,28 @@ struct HorizontalThreeFingerRecognizer {
 
     let lockDistanceX: Double
     let verticalRejectionRatio: Double
+    let verticalRejectionDistance: Double
     let horizontalDominanceRatio: Double
     let minHoldDuration: Double
+    let armedContactGraceDuration: Double
+    let quickFlickMinDistanceX: Double
 
     init(
-        lockDistanceX: Double = 0.032,
-        verticalRejectionRatio: Double = 0.90,
-        horizontalDominanceRatio: Double = 1.55,
-        minHoldDuration: Double = 0.018
+        lockDistanceX: Double = 0.024,
+        verticalRejectionRatio: Double = 1.25,
+        verticalRejectionDistance: Double = 0.035,
+        horizontalDominanceRatio: Double = 1.15,
+        minHoldDuration: Double = 0.018,
+        armedContactGraceDuration: Double = 0.028,
+        quickFlickMinDistanceX: Double = 0.018
     ) {
         self.lockDistanceX = lockDistanceX
         self.verticalRejectionRatio = verticalRejectionRatio
+        self.verticalRejectionDistance = verticalRejectionDistance
         self.horizontalDominanceRatio = horizontalDominanceRatio
         self.minHoldDuration = minHoldDuration
+        self.armedContactGraceDuration = armedContactGraceDuration
+        self.quickFlickMinDistanceX = quickFlickMinDistanceX
     }
 
     var isTracking: Bool {
@@ -126,10 +144,33 @@ struct HorizontalThreeFingerRecognizer {
                 let event = finishIfTracking()
                 phase = .idle
                 return event
-            case .armed:
-                let event = finishIfQuickArmedFlick() ?? .cancelled
+            case .armed(let startX, let startY, let armedTimestamp, let lastX, let lastY, let lastTimestamp, let recentVel, let dropTimestamp):
+                if let flick = finishIfQuickArmedFlick() {
+                    phase = .idle
+                    return flick
+                }
+                // Tolerate a brief 1-2 frame 3->2->3 contact dip while armed so light fingers don't reset the swipe.
+                if count == 2 {
+                    if let droppedAt = dropTimestamp {
+                        if timestamp - droppedAt <= armedContactGraceDuration {
+                            return nil
+                        }
+                    } else {
+                        phase = .armed(
+                            startX: startX,
+                            startY: startY,
+                            armedTimestamp: armedTimestamp,
+                            lastX: lastX,
+                            lastY: lastY,
+                            lastTimestamp: lastTimestamp,
+                            recentVelocityX: recentVel,
+                            dropTimestamp: timestamp
+                        )
+                        return nil
+                    }
+                }
                 phase = .idle
-                return event
+                return .cancelled
             case .idle, .ignoredUntilRelease:
                 return nil
             }
@@ -144,22 +185,49 @@ struct HorizontalThreeFingerRecognizer {
             return nil
 
         case .idle:
-            phase = .armed(startX: cx, startY: cy, armedTimestamp: timestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
+            phase = .armed(
+                startX: cx,
+                startY: cy,
+                armedTimestamp: timestamp,
+                lastX: cx,
+                lastY: cy,
+                lastTimestamp: timestamp,
+                recentVelocityX: 0,
+                dropTimestamp: nil
+            )
             return .touchedDown
 
-        case .armed(let startX, let startY, let armedTimestamp, _, _, _):
+        case .armed(let startX, let startY, let armedTimestamp, let lastX, _, let lastTimestamp, let prevRecentVel, _):
             let dx = cx - startX
             let dy = cy - startY
             let absX = abs(dx)
             let absY = abs(dy)
             let dist = hypot(absX, absY)
 
+            let dt = timestamp - lastTimestamp
+            let updatedRecentVel: Double
+            if dt >= 0.002 {
+                let instVel = max(-8.0, min(8.0, (cx - lastX) / dt))
+                updatedRecentVel = (prevRecentVel * 0.40) + (instVel * 0.60)
+            } else {
+                updatedRecentVel = prevRecentVel
+            }
+
             if dist < 0.012 {
-                phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
+                phase = .armed(
+                    startX: startX,
+                    startY: startY,
+                    armedTimestamp: armedTimestamp,
+                    lastX: cx,
+                    lastY: cy,
+                    lastTimestamp: timestamp,
+                    recentVelocityX: updatedRecentVel,
+                    dropTimestamp: nil
+                )
                 return nil
             }
 
-            if absY > absX * verticalRejectionRatio && absY >= 0.015 {
+            if absY > absX * verticalRejectionRatio && absY >= verticalRejectionDistance {
                 phase = .ignoredUntilRelease
                 return .cancelled
             }
@@ -168,8 +236,10 @@ struct HorizontalThreeFingerRecognizer {
             let heldDuration = max(0, timestamp - armedTimestamp)
             if heldDuration >= minHoldDuration && absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio {
                 let dir: SwipeDirection = dx >= 0 ? .right : .left
-                // Seed velocity from the pre-lock motion so a quick flick lifting right after lock still commits.
-                let initialVel = max(-8.0, min(8.0, dx / max(0.008, heldDuration)))
+                // Seed velocity from pre-lock motion (preferring recent speed if the user paused before flicking).
+                let avgVel = max(-8.0, min(8.0, dx / max(0.008, heldDuration)))
+                let sameDirRecent = (dx >= 0 && updatedRecentVel > 0) || (dx < 0 && updatedRecentVel < 0)
+                let initialVel = (sameDirRecent && abs(updatedRecentVel) > abs(avgVel)) ? updatedRecentVel : avgVel
                 // Anchor drag origin at the lock point so layer motion begins smoothly from 0 with no frame-1 jump.
                 phase = .tracking(
                     startX: cx,
@@ -180,15 +250,24 @@ struct HorizontalThreeFingerRecognizer {
                 return .began(direction: dir, normalizedDeltaX: 0)
             }
 
-            phase = .armed(startX: startX, startY: startY, armedTimestamp: armedTimestamp, lastX: cx, lastY: cy, lastTimestamp: timestamp)
+            phase = .armed(
+                startX: startX,
+                startY: startY,
+                armedTimestamp: armedTimestamp,
+                lastX: cx,
+                lastY: cy,
+                lastTimestamp: timestamp,
+                recentVelocityX: updatedRecentVel,
+                dropTimestamp: nil
+            )
             return nil
 
         case .tracking(let startX, let lastX, let lastTimestamp, let prevVel):
             let dt = max(0.002, timestamp - lastTimestamp)
             let instVel = (cx - lastX) / dt
-            // Clamp spikes from jittery timestamps, then smooth lightly for natural release momentum.
+            // Clamp spikes from jittery timestamps, then smooth so 1-frame lift-off deceleration doesn't erase flick momentum.
             let clampedVel = max(-8.0, min(8.0, instVel))
-            let smoothedVel = (prevVel * 0.55) + (clampedVel * 0.45)
+            let smoothedVel = (prevVel * 0.65) + (clampedVel * 0.35)
             phase = .tracking(
                 startX: startX,
                 lastX: cx,
@@ -207,14 +286,20 @@ struct HorizontalThreeFingerRecognizer {
     }
 
     private func finishIfQuickArmedFlick() -> ThreeFingerSwipeEvent? {
-        guard case .armed(let startX, let startY, _, let lastX, let lastY, _) = phase else {
+        guard case .armed(let startX, let startY, let armedTimestamp, let lastX, let lastY, let lastTimestamp, let recentVel, _) = phase else {
             return nil
         }
         let dx = lastX - startX
         let dy = lastY - startY
         let absX = abs(dx)
         let absY = abs(dy)
-        guard absX >= lockDistanceX && absX >= absY * horizontalDominanceRatio else {
+        guard absX >= absY * horizontalDominanceRatio else {
+            return nil
+        }
+        let duration = max(0.008, lastTimestamp - armedTimestamp)
+        let avgSpeed = absX / duration
+        let peakSpeed = max(avgSpeed, abs(recentVel))
+        guard absX >= lockDistanceX || (absX >= quickFlickMinDistanceX && peakSpeed >= 0.70) else {
             return nil
         }
         return .quickFlick(direction: dx >= 0 ? .right : .left)
@@ -255,6 +340,23 @@ struct HorizontalThreeFingerRecognizer {
     }
 }
 
+/// Routes multitouch frames per physical device so resting a finger on a Magic Mouse
+/// or second trackpad never cancels an active 3-finger swipe on the primary trackpad.
+struct MultiDeviceThreeFingerRecognizer {
+    private var recognizers: [UInt: HorizontalThreeFingerRecognizer] = [:]
+
+    mutating func reset() {
+        recognizers.removeAll()
+    }
+
+    mutating func process(deviceID: UInt, touches: [TouchSample], timestamp: Double) -> ThreeFingerSwipeEvent? {
+        var rec = recognizers[deviceID] ?? HorizontalThreeFingerRecognizer()
+        let event = rec.process(touches: touches, timestamp: timestamp)
+        recognizers[deviceID] = rec
+        return event
+    }
+}
+
 // MARK: - Live MultitouchSupport Bridge
 
 private typealias MTDeviceRef = UnsafeMutableRawPointer
@@ -284,16 +386,16 @@ private final class ActiveMultitouchBridge {
         lock.withLock { $0.tracker = tracker }
     }
 
-    func dispatch(touches: [TouchSample], timestamp: Double) {
+    func dispatch(deviceID: UInt, touches: [TouchSample], timestamp: Double) {
         guard let tracker = lock.withLock({ $0.tracker }) else { return }
         // Hop off MultitouchSupport's small-stack HID callback thread immediately.
         queue.async {
-            tracker.handleSamples(touches, timestamp: timestamp)
+            tracker.handleSamples(deviceID: deviceID, touches, timestamp: timestamp)
         }
     }
 }
 
-private let mtGlobalCallback: MTContactCallback = { _, rawTouchPtr, count, timestamp, _ in
+private let mtGlobalCallback: MTContactCallback = { device, rawTouchPtr, count, timestamp, _ in
     var samples: [TouchSample] = []
     if let raw = rawTouchPtr, count > 0 {
         let ptr = raw.assumingMemoryBound(to: MTTouch.self)
@@ -310,7 +412,8 @@ private let mtGlobalCallback: MTContactCallback = { _, rawTouchPtr, count, times
             ))
         }
     }
-    ActiveMultitouchBridge.shared.dispatch(touches: samples, timestamp: timestamp)
+    let deviceID = device.map { UInt(bitPattern: $0) } ?? 0
+    ActiveMultitouchBridge.shared.dispatch(deviceID: deviceID, touches: samples, timestamp: timestamp)
     return 0
 }
 
@@ -320,7 +423,7 @@ final class MultitouchTracker {
     private var deviceListRef: CFArray?
     private var wakeObserver: NSObjectProtocol?
     private var screenChangeObserver: NSObjectProtocol?
-    private var recognizer = HorizontalThreeFingerRecognizer()
+    private var recognizer = MultiDeviceThreeFingerRecognizer()
     private let recognizerLock = OSAllocatedUnfairLock()
     private var isRunning = false
 
@@ -469,9 +572,9 @@ final class MultitouchTracker {
         }
     }
 
-    fileprivate func handleSamples(_ samples: [TouchSample], timestamp: Double) {
+    fileprivate func handleSamples(deviceID: UInt, _ samples: [TouchSample], timestamp: Double) {
         let event = recognizerLock.withLock {
-            recognizer.process(touches: samples, timestamp: timestamp)
+            recognizer.process(deviceID: deviceID, touches: samples, timestamp: timestamp)
         }
         guard let event, let callback = onEvent else { return }
         DispatchQueue.main.async {

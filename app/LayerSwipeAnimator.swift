@@ -16,7 +16,6 @@ private final class PassiveOverlayWindow: NSWindow {
 @MainActor
 final class LayerSwipeAnimator {
     private static let stepPoints: CGFloat = LayerScrubMath.defaultStepPoints
-    private static let glideDistance: CGFloat = 280
 
     private struct CapturedWindow: @unchecked Sendable {
         let image: CGImage
@@ -594,22 +593,16 @@ final class LayerSwipeAnimator {
             let localT = negProgress - CGFloat(completedSteps)
             let eased = applyDetent ? LayerScrubMath.detentEasedFraction(localT) : localT
             visualProgress = -(CGFloat(completedSteps) + eased)
-            let incomingPose = LayerScrubMath.pullInPose(eased: eased, glideDistance: Self.glideDistance)
+            let incomingPose = LayerScrubMath.pullInPose(eased: eased)
             let baseTop = LayerScrubMath.wrappedIndex(-completedSteps, layerCount: total)
 
             for (idx, container) in layerContainers.enumerated() {
                 container.removeAllAnimations()
                 let offset = LayerScrubMath.wrappedIndex(idx - baseTop, layerCount: total)
                 if offset == total - 1 {
-                    if eased > 0.0001 {
-                        container.zPosition = CGFloat(2 * total)
-                        container.transform = makeTransform(tx: incomingPose.translationX, scale: incomingPose.scale)
-                        container.opacity = incomingPose.opacity
-                    } else {
-                        container.zPosition = CGFloat(total)
-                        container.transform = CATransform3DIdentity
-                        container.opacity = 1.0
-                    }
+                    container.zPosition = incomingPose.isBehindStack ? CGFloat(total) : CGFloat(2 * total)
+                    container.transform = makeTransform(tx: incomingPose.translationX, scale: incomingPose.scale)
+                    container.opacity = incomingPose.opacity
                 } else {
                     container.zPosition = CGFloat(2 * total - 1 - offset)
                     container.transform = CATransform3DIdentity

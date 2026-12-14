@@ -229,12 +229,15 @@ private func testLayerScrubMath() {
     check(abs(cardEnd.translationX) < 0.001 && abs(cardEnd.scale - 1.0) < 0.001 && abs(cardEnd.opacity - 1.0) < 0.001 && cardEnd.isBehindStack, "Card must finish neatly at rest behind stack with full opacity")
     check(abs(cardLeftPeak.translationX + cardAtSwap.translationX) < 0.001, "Card deck peak must be symmetric for left vs right")
 
-    // 6. Pull-in pose (left swipe): enters from right in front, solid by midpoint, lands cleanly at origin.
+    // 6. Pull-in pose (left swipe): starts at rest behind stack (no frame-1 teleport), glides out left, pops in front continuously across Z-swap, lands at origin.
     let pullStart = LayerScrubMath.pullInPose(eased: 0.0)
-    let pullMid = LayerScrubMath.pullInPose(eased: 0.5)
+    let pullBeforeSwap = LayerScrubMath.pullInPose(eased: LayerScrubMath.pullInSwapPoint - 0.0001)
+    let pullAtSwap = LayerScrubMath.pullInPose(eased: LayerScrubMath.pullInSwapPoint)
     let pullEnd = LayerScrubMath.pullInPose(eased: 1.0)
-    check(pullStart.translationX > 0 && abs(pullStart.opacity) < 0.001 && !pullStart.isBehindStack, "Pull-in starts off to the right at 0 opacity in front")
-    check(pullMid.translationX > 0 && pullMid.translationX < pullStart.translationX && abs(pullMid.opacity - 1.0) < 0.001, "Pull-in reaches full opacity by midpoint while gliding left")
+    check(abs(pullStart.translationX) < 0.001 && abs(pullStart.scale - 1.0) < 0.001 && abs(pullStart.opacity - 1.0) < 0.001 && pullStart.isBehindStack, "Pull-in must start at rest behind stack with full opacity (no frame-1 teleport)")
+    check(pullBeforeSwap.isBehindStack && !pullAtSwap.isBehindStack, "Pull-in must pop in front of stack at swap point")
+    check(pullAtSwap.translationX < -200 && abs(pullBeforeSwap.translationX - pullAtSwap.translationX) < 0.5, "Pull-in X must glide left and be continuous across Z-swap")
+    check(abs(pullBeforeSwap.scale - pullAtSwap.scale) < 0.001 && abs(pullBeforeSwap.opacity - pullAtSwap.opacity) < 0.01, "Pull-in scale and opacity must be continuous across Z-swap")
     check(abs(pullEnd.translationX) < 0.001 && abs(pullEnd.scale - 1.0) < 0.001 && abs(pullEnd.opacity - 1.0) < 0.001 && !pullEnd.isBehindStack, "Pull-in finishes at x=0, scale=1, opacity=1 in front")
 }
 
@@ -389,6 +392,82 @@ private func testThreeFingerRecognizer() {
     } else {
         check(false, "Expected .ended on lift right after lock; got \(String(describing: postLockEnd))")
     }
+
+    // 6d. Natural ~36-degree wrist-arc horizontal swipe must lock and end cleanly (no dead zone).
+    var arcRec = HorizontalThreeFingerRecognizer()
+    var arcEvents: [ThreeFingerSwipeEvent] = []
+    for i in 0...10 {
+        let u = Double(i) / 10.0
+        if let e = arcRec.process(touches: threeFingers(0.40 + 0.14 * u, 0.50 + 0.10 * u), timestamp: u * 0.080) {
+            arcEvents.append(e)
+        }
+    }
+    if let e = arcRec.process(touches: [], timestamp: 0.088) { arcEvents.append(e) }
+    check(arcEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "Natural 36-deg wrist-arc swipe must lock .began(.right); got \(arcEvents)")
+    check(arcEvents.contains(where: { if case .ended = $0 { return true }; return false }), "Natural 36-deg wrist-arc swipe must emit .ended; got \(arcEvents)")
+
+    // 6e. Slight vertical finger-landing roll (~1.6mm Y jitter) before moving horizontally must not permanently ignore the swipe.
+    var rollRec = HorizontalThreeFingerRecognizer()
+    var rollEvents: [ThreeFingerSwipeEvent] = []
+    let rollFrames: [(Double, Double, Double)] = [
+        (0.400, 0.500, 0.000),
+        (0.405, 0.516, 0.008),
+        (0.435, 0.520, 0.016),
+        (0.480, 0.522, 0.024),
+        (0.530, 0.522, 0.032),
+    ]
+    for (x, y, t) in rollFrames {
+        if let e = rollRec.process(touches: threeFingers(x, y), timestamp: t) { rollEvents.append(e) }
+    }
+    if let e = rollRec.process(touches: [], timestamp: 0.040) { rollEvents.append(e) }
+    check(rollEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "Slight Y roll on touch-down followed by horizontal swipe must still trigger .began; got \(rollEvents)")
+
+    // 6f. Brief 1-frame 3->2->3 contact dip while armed must preserve swipe progress instead of cancelling.
+    var dipRec = HorizontalThreeFingerRecognizer()
+    var dipEvents: [ThreeFingerSwipeEvent] = []
+    if let e = dipRec.process(touches: threeFingers(0.400, 0.50), timestamp: 0.000) { dipEvents.append(e) }
+    if let e = dipRec.process(touches: threeFingers(0.415, 0.50), timestamp: 0.010) { dipEvents.append(e) }
+    if let e = dipRec.process(touches: Array(threeFingers(0.422, 0.50).prefix(2)), timestamp: 0.016) { dipEvents.append(e) }
+    if let e = dipRec.process(touches: threeFingers(0.435, 0.50), timestamp: 0.024) { dipEvents.append(e) }
+    if let e = dipRec.process(touches: threeFingers(0.460, 0.50), timestamp: 0.034) { dipEvents.append(e) }
+    if let e = dipRec.process(touches: [], timestamp: 0.042) { dipEvents.append(e) }
+    check(dipEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "1-frame 3->2->3 dip while armed must still lock .began(.right); got \(dipEvents)")
+
+    // 6g. Fast short flick (dx=0.025 in 14ms) lifting before minHoldDuration must emit .quickFlick.
+    var shortFlickRec = HorizontalThreeFingerRecognizer()
+    _ = shortFlickRec.process(touches: threeFingers(0.500, 0.50), timestamp: 0.000)
+    _ = shortFlickRec.process(touches: threeFingers(0.513, 0.50), timestamp: 0.007)
+    _ = shortFlickRec.process(touches: threeFingers(0.525, 0.50), timestamp: 0.014)
+    let shortFlickEnd = shortFlickRec.process(touches: [], timestamp: 0.020)
+    check(shortFlickEnd == .quickFlick(direction: .right), "Fast short flick (dx=0.025 in 14ms) must emit .quickFlick(.right); got \(String(describing: shortFlickEnd))")
+
+    // 6h. Resting 3 fingers briefly then flicking must preserve true flick velocity (not diluted by rest time).
+    var restFlickRec = HorizontalThreeFingerRecognizer()
+    _ = restFlickRec.process(touches: threeFingers(0.500, 0.50), timestamp: 0.000)
+    _ = restFlickRec.process(touches: threeFingers(0.500, 0.50), timestamp: 0.120)
+    _ = restFlickRec.process(touches: threeFingers(0.515, 0.50), timestamp: 0.130)
+    let restBegan = restFlickRec.process(touches: threeFingers(0.535, 0.50), timestamp: 0.140)
+    check(restBegan == .began(direction: .right, normalizedDeltaX: 0), "Rest-then-flick should lock .began(.right); got \(String(describing: restBegan))")
+    let restEnd = restFlickRec.process(touches: [], timestamp: 0.146)
+    if case .ended(_, let vx) = restEnd {
+        check(vx > 1.0, "Rest-then-flick must preserve recent flick velocity instead of dividing by rest duration; got vx=\(vx)")
+    } else {
+        check(false, "Rest-then-flick must emit .ended on lift; got \(String(describing: restEnd))")
+    }
+
+    // 6i. Multi-device isolation: idle/1-finger frames from a second device must not cancel an active 3-finger swipe.
+    var multiRec = MultiDeviceThreeFingerRecognizer()
+    let trackpadID: UInt = 1001
+    let mouseID: UInt = 2002
+    var multiEvents: [ThreeFingerSwipeEvent] = []
+    if let e = multiRec.process(deviceID: trackpadID, touches: threeFingers(0.40, 0.50), timestamp: 0.000) { multiEvents.append(e) }
+    if let e = multiRec.process(deviceID: mouseID, touches: [TouchSample(x: 0.5, y: 0.5, isTouching: true)], timestamp: 0.008) { multiEvents.append(e) }
+    if let e = multiRec.process(deviceID: trackpadID, touches: threeFingers(0.45, 0.50), timestamp: 0.020) { multiEvents.append(e) }
+    if let e = multiRec.process(deviceID: mouseID, touches: [], timestamp: 0.025) { multiEvents.append(e) }
+    if let e = multiRec.process(deviceID: trackpadID, touches: threeFingers(0.55, 0.50), timestamp: 0.040) { multiEvents.append(e) }
+    if let e = multiRec.process(deviceID: trackpadID, touches: [], timestamp: 0.050) { multiEvents.append(e) }
+    check(multiEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "Interleaved frames from another multitouch device must not cancel trackpad swipe; got \(multiEvents)")
+    check(multiEvents.contains(where: { if case .ended = $0 { return true }; return false }), "Trackpad swipe must finish cleanly despite second device frames; got \(multiEvents)")
 
     // 7. MultitouchSupport ABI stride check.
     check(MemoryLayout<MTTouch>.stride == 96, "MTTouch stride must match macOS MultitouchSupport ABI (96 bytes)")

@@ -229,24 +229,44 @@ enum LayerScrubMath {
         }
     }
 
-    /// Pure pose for pulling a back layer in from the right edge onto the front during a left swipe.
-    /// `eased` = 0 starts off to the right at 0 opacity; `eased` = 1 lands squarely on top at 1.0 opacity.
+    static let pullInSwapPoint: CGFloat = 0.45
+
+    /// Continuous card-deck reverse pose for pulling a back layer onto the front during a left swipe.
+    /// Phase A (`0..<pullInSwapPoint`): glides out to the left from behind the stack starting at
+    /// `x = 0, opacity = 1` (zero frame-1 teleport).
+    /// Phase B (`pullInSwapPoint...1`): pops in front of the stack at the peak and glides home to `x = 0`.
     static func pullInPose(
         eased: CGFloat,
-        glideDistance: CGFloat = 280,
-        minScale: CGFloat = 0.975
+        peakOffset: CGFloat = 260,
+        minScale: CGFloat = 0.96,
+        minOpacity: CGFloat = 0.35
     ) -> CardDeckPose {
         let x = min(1.0, max(0.0, eased))
-        let remaining = 1.0 - x
-        let tx = remaining * glideDistance
-        let scale = 1.0 - (1.0 - minScale) * remaining
-        let opacity = Float(smoothstep(edge0: 0.0, edge1: 0.50, x: x))
-        return CardDeckPose(
-            translationX: tx,
-            scale: scale,
-            opacity: opacity,
-            isBehindStack: false
-        )
+        let swap = pullInSwapPoint
+        let maxShrink = 1.0 - minScale
+        let maxFade = 1.0 - minOpacity
+
+        if x < swap {
+            let u = x / swap
+            let outFrac = sin(u * (.pi * 0.5))
+            let fadeRamp = smoothstep(edge0: 0.0, edge1: swap, x: x)
+            return CardDeckPose(
+                translationX: -outFrac * peakOffset,
+                scale: 1.0 - maxShrink * outFrac,
+                opacity: Float(1.0 - maxFade * fadeRamp),
+                isBehindStack: true
+            )
+        } else {
+            let v = (x - swap) / (1.0 - swap)
+            let backFrac = cos(v * (.pi * 0.5))
+            let recoverRamp = smoothstep(edge0: swap, edge1: 0.85, x: x)
+            return CardDeckPose(
+                translationX: -backFrac * peakOffset,
+                scale: 1.0 - maxShrink * backFrac,
+                opacity: Float(minOpacity + maxFade * recoverRamp),
+                isBehindStack: false
+            )
+        }
     }
 
     /// Chooses the signed target rotation step on finger release using position + flick momentum.
@@ -275,12 +295,12 @@ enum LayerScrubMath {
 
         // Quick flick advances at least 1 layer in the flick direction even on a short swipe
         // or when fingers lift immediately after horizontal lock (progress == 0 with high flick velocity).
-        if (velocityPointsPerSec >= 240 && progress >= 0.06) || (velocityPointsPerSec >= 360 && progress >= 0) {
+        if (velocityPointsPerSec >= 180 && progress >= 0.05) || (velocityPointsPerSec >= 280 && progress >= 0) {
             let projected = progress + (velocityPointsPerSec * 0.14) / stepPoints
             let snapped = Int(projected.rounded())
             return clampStep(max(Int(floor(progress)) + 1, snapped))
         }
-        if (velocityPointsPerSec <= -240 && progress <= -0.06) || (velocityPointsPerSec <= -360 && progress <= 0) {
+        if (velocityPointsPerSec <= -180 && progress <= -0.05) || (velocityPointsPerSec <= -280 && progress <= 0) {
             let projected = progress + (velocityPointsPerSec * 0.14) / stepPoints
             let snapped = Int(projected.rounded())
             return clampStep(min(Int(ceil(progress)) - 1, snapped))
