@@ -42,6 +42,9 @@ SWIFT_FILES=(
   "$ROOT_DIR/app/DockSwipeSynthesizer.swift"
   "$ROOT_DIR/app/MouseGestureTweak.swift"
   "$ROOT_DIR/app/MouseGesturesCardView.swift"
+  "$ROOT_DIR/app/SmoothScrollConfig.swift"
+  "$ROOT_DIR/app/SmoothScrollTweak.swift"
+  "$ROOT_DIR/app/SmoothScrollCardView.swift"
   "$ROOT_DIR/app/QuitAndDeleteTweak.swift"
   "$ROOT_DIR/app/MacBitsWindowView.swift"
   "$ROOT_DIR/app/MacBitsApp.swift"
@@ -116,6 +119,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
+  <true/>
+  <key>NSAppSleepDisabled</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>

@@ -19,6 +19,13 @@ Map extra mouse buttons, including middle click and side buttons, to click actio
 - **Trackpad gestures from a mouse.** Hold an extra mouse button and drag to trigger native 4-finger Spaces, Mission Control, and App Exposé gestures, or scrub through window layers.
 - **Per-button configuration.** Click any button badge in the MacBits window to detect a hardware button from your mouse, or use Detect Button to add another binding.
 
+### Smooth scrolling
+
+Turns discrete mouse wheel notches into continuous 120 fps scrolling with trackpad-style momentum and native macOS elastic overscroll.
+
+- **Trackpad-safe.** Native trackpad, Magic Mouse, and Command/Control zoom scrolls pass through untouched.
+- **Tunable feel.** Adjust scroll speed, smoothness, wheel direction, and Shift + wheel horizontal scrolling inside the MacBits window.
+
 ### Quit & Delete
 
 MacBits watches for Finder's "can't be moved to the Trash because it's open" alert and places a floating Quit & Delete button below it. One click quits the running app, dismisses the alert, and moves the app bundle to Trash.

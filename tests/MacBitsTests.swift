@@ -744,16 +744,188 @@ private func testMouseGestureStateMachine() {
           "cancel() during layer scrub must emit layerScrubCancelled and reset to idle")
 }
 
+private func testSmoothScrollEngine() {
+    let defaults = SmoothScrollSettings.default
+
+    // 1. Interception filter: only discrete mouse wheel without zoom modifiers is intercepted.
+    let discreteTick = SmoothScrollInput(
+        deltaY: -1, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 0,
+        isZoomModifierPressed: false, isShiftPressed: false
+    )
+    let trackpadTick = SmoothScrollInput(
+        deltaY: -10, deltaX: 0, isContinuous: true,
+        scrollPhase: 2, momentumPhase: 0,
+        isZoomModifierPressed: false, isShiftPressed: false
+    )
+    let momentumTrackpadTick = SmoothScrollInput(
+        deltaY: -4, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 2,
+        isZoomModifierPressed: false, isShiftPressed: false
+    )
+    let zoomTick = SmoothScrollInput(
+        deltaY: 1, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 0,
+        isZoomModifierPressed: true, isShiftPressed: false
+    )
+    let zeroTick = SmoothScrollInput(
+        deltaY: 0, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 0,
+        isZoomModifierPressed: false, isShiftPressed: false
+    )
+
+    check(SmoothScrollEngine.shouldIntercept(discreteTick), "Discrete mouse wheel tick must be intercepted")
+    check(!SmoothScrollEngine.shouldIntercept(trackpadTick), "Continuous trackpad scroll must pass through")
+    check(!SmoothScrollEngine.shouldIntercept(momentumTrackpadTick), "Native momentum scroll must pass through")
+    check(!SmoothScrollEngine.shouldIntercept(zoomTick), "Command/Control zoom scroll must pass through")
+    check(!SmoothScrollEngine.shouldIntercept(zeroTick), "Zero-delta scroll must not be intercepted")
+
+    // 2. Single notch converges to basePixelsPerNotch without overshoot and emits trackpad phase lifecycle.
+    var engine = SmoothScrollEngine()
+    let dt = 1.0 / 120.0
+    var now = 10.0
+    engine.enqueue(discreteTick, settings: defaults, now: now)
+    check(!engine.isIdle, "Engine must become active after enqueue")
+
+    var emitted: [SmoothScrollFrameEvent] = []
+    for _ in 0..<240 {
+        now += dt
+        let frameEvents = engine.step(dt: dt, settings: defaults, now: now)
+        emitted.append(contentsOf: frameEvents)
+        if engine.isIdle { break }
+    }
+
+    check(engine.isIdle, "Engine must settle back to idle within 2 seconds after a single notch")
+    let totalY = emitted.reduce(0.0) { $0 + $1.deltaY }
+    check(abs(totalY - (-SmoothScrollEngine.basePixelsPerNotch)) < 0.5,
+          "Single notch total distance should match basePixelsPerNotch (-48), got \(totalY)")
+    check(emitted.allSatisfy { $0.deltaY <= 0.0001 }, "Single downward notch must never overshoot upward")
+    check(emitted.first?.scrollPhase == SmoothScrollEngine.scrollPhaseBegan,
+          "First frame must emit scrollPhaseBegan")
+    check(emitted.contains { $0.scrollPhase == SmoothScrollEngine.scrollPhaseEnded },
+          "Active phase must transition via scrollPhaseEnded")
+    check(emitted.contains { $0.momentumPhase == SmoothScrollEngine.momentumPhaseBegin },
+          "Glide phase must emit momentumPhaseBegin")
+    check(emitted.last?.momentumPhase == SmoothScrollEngine.momentumPhaseEnd,
+          "Settling from momentum must emit momentumPhaseEnd")
+
+    // 3. Rapid wheel spins accelerate smoothly and cover more distance per notch than slow ticks.
+    var slowEngine = SmoothScrollEngine()
+    var fastEngine = SmoothScrollEngine()
+    slowEngine.enqueue(discreteTick, settings: defaults, now: 20.0)
+    slowEngine.enqueue(discreteTick, settings: defaults, now: 20.25)
+    let slowTarget = abs(slowEngine.remainingY)
+
+    fastEngine.enqueue(discreteTick, settings: defaults, now: 20.0)
+    fastEngine.enqueue(discreteTick, settings: defaults, now: 20.025)
+    fastEngine.enqueue(discreteTick, settings: defaults, now: 20.050)
+    let fastTargetPerNotch = abs(fastEngine.remainingY) / 3.0
+    let slowTargetPerNotch = slowTarget / 2.0
+    check(fastTargetPerNotch > slowTargetPerNotch * 1.2,
+          "Rapid wheel spin should accelerate per-notch distance (fast=\(fastTargetPerNotch), slow=\(slowTargetPerNotch))")
+
+    // 4. Opposite-direction wheel tick cancels opposing inertia immediately.
+    var revEngine = SmoothScrollEngine()
+    var revNow = 30.0
+    revEngine.enqueue(discreteTick, settings: defaults, now: revNow)
+    for _ in 0..<5 {
+        revNow += dt
+        _ = revEngine.step(dt: dt, settings: defaults, now: revNow)
+    }
+    check(revEngine.remainingY < 0 && revEngine.velocityY < 0, "Should be scrolling negatively before reversal")
+    let upTick = SmoothScrollInput(
+        deltaY: 1, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 0,
+        isZoomModifierPressed: false, isShiftPressed: false
+    )
+    revEngine.enqueue(upTick, settings: defaults, now: revNow + 0.01)
+    check(revEngine.remainingY > 0 && revEngine.velocityY >= 0,
+          "Reversing wheel direction must immediately cancel opposing inertia")
+
+    // 5. New wheel tick during momentum ends momentum cleanly before starting a fresh active gesture.
+    var reengageEngine = SmoothScrollEngine()
+    var t = 40.0
+    reengageEngine.enqueue(discreteTick, settings: defaults, now: t)
+    for _ in 0..<18 {
+        t += dt
+        _ = reengageEngine.step(dt: dt, settings: defaults, now: t)
+    }
+    check(reengageEngine.phaseState == .momentum, "Engine should be in momentum after >90ms without ticks")
+    reengageEngine.enqueue(discreteTick, settings: defaults, now: t + dt)
+    let handoff = reengageEngine.step(dt: dt, settings: defaults, now: t + 2 * dt)
+    check(handoff.count == 2
+          && handoff[0].momentumPhase == SmoothScrollEngine.momentumPhaseEnd
+          && handoff[1].scrollPhase == SmoothScrollEngine.scrollPhaseBegan,
+          "Re-engaging mid-momentum must emit momentumPhaseEnd followed by scrollPhaseBegan")
+
+    // 6. Reverse wheel direction and Shift + vertical -> horizontal mapping.
+    var customSettings = SmoothScrollSettings.default
+    customSettings.reverseDirection = true
+    customSettings.horizontalWithShift = true
+    var shiftEngine = SmoothScrollEngine()
+    let shiftTick = SmoothScrollInput(
+        deltaY: -1, deltaX: 0, isContinuous: false,
+        scrollPhase: 0, momentumPhase: 0,
+        isZoomModifierPressed: false, isShiftPressed: true
+    )
+    shiftEngine.enqueue(shiftTick, settings: customSettings, now: 50.0)
+    let shiftFrames = shiftEngine.step(dt: dt, settings: customSettings, now: 50.0 + dt)
+    check(shiftFrames.count == 1
+          && shiftFrames[0].deltaY == 0
+          && shiftFrames[0].deltaX > 0
+          && shiftFrames[0].consumedShift,
+          "Shift + vertical wheel with reverseDirection must scroll positively on X and mark consumedShift")
+
+    // 7. Cancel emits clean phase terminator from both active and momentum states.
+    var cancelActive = SmoothScrollEngine()
+    cancelActive.enqueue(discreteTick, settings: defaults, now: 60.0)
+    _ = cancelActive.step(dt: dt, settings: defaults, now: 60.0 + dt)
+    let cancelledActive = cancelActive.cancel()
+    check(cancelledActive.count == 1
+          && cancelledActive[0].scrollPhase == SmoothScrollEngine.scrollPhaseCancelled
+          && cancelActive.isIdle,
+          "cancel() from active scroll must emit scrollPhaseCancelled")
+
+    var cancelMomentum = SmoothScrollEngine()
+    var mt = 70.0
+    cancelMomentum.enqueue(discreteTick, settings: defaults, now: mt)
+    for _ in 0..<18 {
+        mt += dt
+        _ = cancelMomentum.step(dt: dt, settings: defaults, now: mt)
+    }
+    let cancelledMom = cancelMomentum.cancel()
+    check(cancelledMom.count == 1
+          && cancelledMom[0].momentumPhase == SmoothScrollEngine.momentumPhaseEnd
+          && cancelMomentum.isIdle,
+          "cancel() from momentum must emit momentumPhaseEnd")
+
+    // 8. Settings clamping and JSON persistence round-trip.
+    let outOfBounds = SmoothScrollSettings(
+        speed: 9.0, smoothness: 0.01, reverseDirection: true, horizontalWithShift: false
+    )
+    if let encoded = SmoothScrollTweak.encodeSettings(outOfBounds),
+       let decoded = SmoothScrollTweak.decodeSettings(from: encoded) {
+        check(decoded.speed == SmoothScrollSettings.speedRange.upperBound, "Speed must clamp to upper bound")
+        check(decoded.smoothness == SmoothScrollSettings.smoothnessRange.lowerBound, "Smoothness must clamp to lower bound")
+        check(decoded.reverseDirection == true && decoded.horizontalWithShift == false, "Boolean settings must round-trip")
+    } else {
+        check(false, "SmoothScrollSettings JSON encode/decode must succeed")
+    }
+}
+
 @main
 struct MacBitsTestRunner {
+    @MainActor
     static func main() {
         testLayerPartitioning()
         testLayerScrubMath()
         testThreeFingerRecognizer()
         testWindowRaiserZOrderCheck()
+        testOriginAdjacentReordering()
         testQuitAndDeleteParsing()
         testMouseGestureProfileAndMath()
         testMouseGestureStateMachine()
+        testSmoothScrollEngine()
         print("MacBits tests: \(passed) passed, \(failures) failed")
         if failures > 0 {
             exit(1)

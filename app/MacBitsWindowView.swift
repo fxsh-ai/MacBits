@@ -11,6 +11,7 @@ final class MacBitsWindowController: NSObject, NSWindowDelegate {
     func show(
         layerSwipe: LayerSwipeTweak,
         mouseGestures: MouseGestureTweak,
+        smoothScroll: SmoothScrollTweak,
         quitAndDelete: QuitAndDeleteTweak,
         loginItem: LoginItemController
     ) {
@@ -23,6 +24,7 @@ final class MacBitsWindowController: NSObject, NSWindowDelegate {
         let rootView = MacBitsWindowView(
             layerSwipe: layerSwipe,
             mouseGestures: mouseGestures,
+            smoothScroll: smoothScroll,
             quitAndDelete: quitAndDelete,
             loginItem: loginItem
         )
@@ -56,6 +58,7 @@ final class MacBitsWindowController: NSObject, NSWindowDelegate {
 struct MacBitsWindowView: View {
     @ObservedObject var layerSwipe: LayerSwipeTweak
     @ObservedObject var mouseGestures: MouseGestureTweak
+    @ObservedObject var smoothScroll: SmoothScrollTweak
     @ObservedObject var quitAndDelete: QuitAndDeleteTweak
     @ObservedObject var loginItem: LoginItemController
 
@@ -69,7 +72,7 @@ struct MacBitsWindowView: View {
     }
 
     private var anyBitEnabled: Bool {
-        layerSwipe.isEnabled || mouseGestures.isEnabled || quitAndDelete.isEnabled
+        layerSwipe.isEnabled || mouseGestures.isEnabled || smoothScroll.isEnabled || quitAndDelete.isEnabled
     }
 
     var body: some View {
@@ -95,6 +98,11 @@ struct MacBitsWindowView: View {
                     accessibilityGranted: layerSwipe.accessibilityGranted
                 )
 
+                SmoothScrollCardView(
+                    smoothScroll: smoothScroll,
+                    accessibilityGranted: layerSwipe.accessibilityGranted
+                )
+
                 footerBar
             }
             .padding(.horizontal, 24)
@@ -106,6 +114,7 @@ struct MacBitsWindowView: View {
         .onAppear {
             layerSwipe.refreshStatus()
             mouseGestures.refreshStatus()
+            smoothScroll.refreshStatus()
             loginItem.refresh()
             showPermissionBanner = !allPermissionsGranted
             startPermissionPollingIfNeeded()
@@ -140,6 +149,7 @@ struct MacBitsWindowView: View {
                 let target = !anyBitEnabled
                 layerSwipe.isEnabled = target
                 mouseGestures.isEnabled = target
+                smoothScroll.isEnabled = target
                 quitAndDelete.isEnabled = target
             }
             .controlSize(.regular)
@@ -175,7 +185,7 @@ struct MacBitsWindowView: View {
                     if !layerSwipe.accessibilityGranted {
                         permissionPill(
                             title: "Accessibility",
-                            detail: "Needed for window layers, mouse gestures, and Finder alerts",
+                            detail: "Needed for window layers, mouse gestures, smooth scrolling, and Finder alerts",
                             actionTitle: "Grant"
                         ) {
                             layerSwipe.requestAccessibility()
@@ -258,7 +268,7 @@ struct MacBitsWindowView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Side-by-side windows move together as one layer. Keep swiping in either direction to loop around the stack with haptic detents, then lift on the one you want.")
+                Text("Side-by-side windows move together as one layer. Swiping across multiple layers in one drag or rapid burst keeps the layer you came from right next to where you land.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -389,6 +399,7 @@ struct MacBitsWindowView: View {
             Task { @MainActor in
                 layerSwipe.refreshStatus()
                 mouseGestures.refreshStatus()
+                smoothScroll.refreshStatus()
             }
         }
     }

@@ -32,6 +32,8 @@ swiftc \
   "$ROOT_DIR/app/MouseGestureConfig.swift" \
   "$ROOT_DIR/app/DockSwipeSynthesizer.swift" \
   "$ROOT_DIR/app/MouseGestureTweak.swift" \
+  "$ROOT_DIR/app/SmoothScrollConfig.swift" \
+  "$ROOT_DIR/app/SmoothScrollTweak.swift" \
   "$ROOT_DIR/app/QuitAndDeleteTweak.swift" \
   "$ROOT_DIR/tests/MacBitsTests.swift" \
   -o "$TEST_BIN"
