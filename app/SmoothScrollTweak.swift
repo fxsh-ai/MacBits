@@ -252,7 +252,7 @@ private final class SmoothScrollRuntime: @unchecked Sendable {
         timer.schedule(
             deadline: .now(),
             repeating: .nanoseconds(Self.frameIntervalNanos),
-            leeway: .microseconds(500)
+            leeway: .microseconds(250)
         )
         timer.setEventHandler { [weak self] in
             self?.tickFrame()

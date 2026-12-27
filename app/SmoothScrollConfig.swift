@@ -79,12 +79,13 @@ struct SmoothScrollEngine: Sendable {
     static let momentumPhaseEnd: UInt32 = 3
 
     /// Base points scrolled for a single slow mouse wheel notch at `speed == 1.0`.
-    static let basePixelsPerNotch: Double = 48.0
+    static let basePixelsPerNotch: Double = 52.0
     /// Time without physical wheel ticks before transitioning from active scroll to momentum coast.
-    static let activeToMomentumDelay: Double = 0.09
+    /// Long enough (280ms) that slow notched wheel turning stays one continuous trackpad gesture.
+    static let activeToMomentumDelay: Double = 0.28
     /// Below these thresholds on both axes, the scroll settles cleanly to rest.
-    static let settleRemainingThreshold: Double = 0.35
-    static let settleVelocityThreshold: Double = 10.0
+    static let settleRemainingThreshold: Double = 0.15
+    static let settleVelocityThreshold: Double = 4.0
 
     private(set) var phaseState: PhaseState = .idle
     private(set) var remainingY: Double = 0
@@ -206,23 +207,26 @@ struct SmoothScrollEngine: Sendable {
         let clamped = settings.clamped()
         let dt = min(max(rawDT, 0.001), 0.05)
 
-        let decayTau = 0.085 * clamped.smoothness
-        let attackTau = 0.016 * min(clamped.smoothness, 1.3)
-        let attackAlpha = 1.0 - exp(-dt / attackTau)
+        // Critically-damped 2nd-order spring (exact analytical step):
+        // Smooth C1 ease-in from v=0 (no sharp notch spike), zero overshoot, and continuous
+        // blending across slow tactile wheel notches.
+        let tau = 0.115 * clamped.smoothness
+        let omega = 1.0 / tau
+        let decay = exp(-omega * dt)
 
         let stepY = advanceAxis(
             remaining: &remainingY,
             velocity: &velocityY,
             dt: dt,
-            decayTau: decayTau,
-            attackAlpha: attackAlpha
+            omega: omega,
+            decay: decay
         )
         let stepX = advanceAxis(
             remaining: &remainingX,
             velocity: &velocityX,
             dt: dt,
-            decayTau: decayTau,
-            attackAlpha: attackAlpha
+            omega: omega,
+            decay: decay
         )
 
         let settled =
@@ -307,6 +311,7 @@ struct SmoothScrollEngine: Sendable {
             break
 
         case .active(let lastInputTime):
+            let momentumDelay = max(Self.activeToMomentumDelay, 2.2 * tau)
             if needsBegan {
                 needsBegan = false
                 events.append(SmoothScrollFrameEvent(
@@ -316,7 +321,7 @@ struct SmoothScrollEngine: Sendable {
                     momentumPhase: Self.momentumPhaseNone,
                     consumedShift: activeConsumedShift
                 ))
-            } else if now - lastInputTime >= Self.activeToMomentumDelay {
+            } else if now - lastInputTime >= momentumDelay {
                 phaseState = .momentum
                 events.append(SmoothScrollFrameEvent(
                     deltaY: 0,
@@ -416,22 +421,27 @@ struct SmoothScrollEngine: Sendable {
         remaining: inout Double,
         velocity: inout Double,
         dt: Double,
-        decayTau: Double,
-        attackAlpha: Double
+        omega: Double,
+        decay: Double
     ) -> Double {
-        let targetVelocity = remaining / decayTau
-        velocity += (targetVelocity - velocity) * attackAlpha
-
-        var step = velocity * dt
-        if remaining == 0 {
-            velocity = 0
+        if remaining == 0 && velocity == 0 {
             return 0
         }
-        if step.sign == remaining.sign && abs(step) > abs(remaining) {
-            step = remaining
+        let r0 = remaining
+        let v0 = velocity
+        let b = r0 * omega - v0
+        let rNext = (r0 + b * dt) * decay
+        let vNext = (v0 + omega * b * dt) * decay
+
+        // Guard against any sign flip from numerical rounding.
+        if r0 != 0 && rNext != 0 && rNext.sign != r0.sign {
+            remaining = 0
             velocity = 0
+            return r0
         }
-        remaining -= step
-        return step
+
+        remaining = rNext
+        velocity = vNext
+        return r0 - rNext
     }
 }

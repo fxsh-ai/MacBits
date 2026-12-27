@@ -846,17 +846,45 @@ private func testSmoothScrollEngine() {
     var reengageEngine = SmoothScrollEngine()
     var t = 40.0
     reengageEngine.enqueue(discreteTick, settings: defaults, now: t)
-    for _ in 0..<18 {
+    for _ in 0..<42 {
         t += dt
         _ = reengageEngine.step(dt: dt, settings: defaults, now: t)
     }
-    check(reengageEngine.phaseState == .momentum, "Engine should be in momentum after >90ms without ticks")
+    check(reengageEngine.phaseState == .momentum, "Engine should be in momentum after >280ms without ticks")
     reengageEngine.enqueue(discreteTick, settings: defaults, now: t + dt)
     let handoff = reengageEngine.step(dt: dt, settings: defaults, now: t + 2 * dt)
     check(handoff.count == 2
           && handoff[0].momentumPhase == SmoothScrollEngine.momentumPhaseEnd
           && handoff[1].scrollPhase == SmoothScrollEngine.scrollPhaseBegan,
           "Re-engaging mid-momentum must emit momentumPhaseEnd followed by scrollPhaseBegan")
+
+    // 5b. Slow tactile wheel scrolling (4 notches/sec, 250ms apart) stays one continuous gesture
+    // without phase restarts and maintains smooth velocity without sawtooth lunging.
+    var slowTactile = SmoothScrollEngine()
+    var st = 45.0
+    var slowEvents: [SmoothScrollFrameEvent] = []
+    var steadyMinSpeed = Double.infinity
+    var steadyMaxSpeed = 0.0
+    for notch in 0..<6 {
+        slowTactile.enqueue(discreteTick, settings: defaults, now: st)
+        for _ in 0..<30 { // 30 frames @ 120Hz = 250ms between notches
+            st += dt
+            let evs = slowTactile.step(dt: dt, settings: defaults, now: st)
+            slowEvents.append(contentsOf: evs)
+            if notch >= 2 {
+                let speed = abs(slowTactile.velocityY)
+                steadyMinSpeed = min(steadyMinSpeed, speed)
+                steadyMaxSpeed = max(steadyMaxSpeed, speed)
+            }
+        }
+    }
+    let beganCount = slowEvents.filter { $0.scrollPhase == SmoothScrollEngine.scrollPhaseBegan }.count
+    let endedCount = slowEvents.filter { $0.scrollPhase == SmoothScrollEngine.scrollPhaseEnded }.count
+    check(beganCount == 1 && endedCount == 0,
+          "Slow 4-notch/sec scrolling must stay one continuous gesture (began=\(beganCount), ended=\(endedCount))")
+    let rippleRatio = steadyMaxSpeed / max(steadyMinSpeed, 0.001)
+    check(rippleRatio < 2.2,
+          "Slow 4-notch/sec velocity must stay smooth without sawtooth jerks (max/min=\(rippleRatio))")
 
     // 6. Reverse wheel direction and Shift + vertical -> horizontal mapping.
     var customSettings = SmoothScrollSettings.default
@@ -889,7 +917,7 @@ private func testSmoothScrollEngine() {
     var cancelMomentum = SmoothScrollEngine()
     var mt = 70.0
     cancelMomentum.enqueue(discreteTick, settings: defaults, now: mt)
-    for _ in 0..<18 {
+    for _ in 0..<42 {
         mt += dt
         _ = cancelMomentum.step(dt: dt, settings: defaults, now: mt)
     }
