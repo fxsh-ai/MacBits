@@ -68,6 +68,13 @@ private func testLayerPartitioning() {
     check(WindowLayerEngine.rotatedBackToFront(rot1).map(\.windowIDs) == [[10], [11], [12]], "Rotate back-to-front should invert front-to-back")
     check(WindowLayerEngine.rotated(chainLayers, by: 2).map(\.windowIDs) == [[12], [10], [11]], "Multi-step rotation by 2 should move L0 and L1 behind L2")
     check(WindowLayerEngine.rotated(chainLayers, by: 0).map(\.windowIDs) == [[10], [11], [12]], "Zero-step rotation should keep stack unchanged")
+
+    // Native macOS Full Screen / Split View Spaces (type 4) and system Spaces (type 2) must disable layer swipe.
+    check(WindowLayerEngine.allowsLayerSwipe(spaceType: 0), "Regular desktop Space (type 0) must allow layer swipe")
+    check(!WindowLayerEngine.allowsLayerSwipe(spaceType: 4), "Native macOS Full Screen / Split View Space (type 4) must block layer swipe")
+    check(!WindowLayerEngine.allowsLayerSwipe(spaceType: 2), "System Space (type 2) must block layer swipe")
+    check(WindowLayerEngine.allowsLayerSwipe(spaceType: nil), "Unavailable SkyLight space type must fall back to allowing layer swipe")
+    check(LiveWindowInspector.currentSpaceType(on: CGMainDisplayID()) != nil, "SkyLight space type lookup must resolve on main display")
 }
 
 private func testLayerScrubMath() {

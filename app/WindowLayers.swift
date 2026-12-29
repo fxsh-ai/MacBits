@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Represents a visible, normal-layer macOS window in global Quartz coordinates (origin top-left of primary screen).
@@ -168,6 +169,14 @@ enum WindowLayerEngine {
             return rotatedLayers
         }
         return moved(rotatedLayers, from: originIdx, to: 1)
+    }
+
+    /// Returns true only when `spaceType` represents a regular desktop Space (`kCGSSpaceUser == 0`)
+    /// or when the Space type could not be queried (`nil`). Native macOS Full Screen / Split View
+    /// Spaces (`4`) and system Spaces (`2`) return false so layer-swiping never fights WindowServer.
+    static func allowsLayerSwipe(spaceType: Int32?) -> Bool {
+        guard let spaceType else { return true }
+        return spaceType == 0
     }
 }
 
@@ -438,8 +447,48 @@ enum LayerScrubMath {
     }
 }
 
-/// Live macOS window & display discovery using CoreGraphics.
+/// Live macOS window & display discovery using CoreGraphics and SkyLight Space queries.
 enum LiveWindowInspector {
+    private enum SkyLightSpaces {
+        private static let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
+            handle.flatMap { dlsym($0, name) }.map { unsafeBitCast($0, to: type) }
+        }
+        static let mainConnectionID = symbol("SLSMainConnectionID", as: (@convention(c) () -> Int32).self)
+        static let managedDisplayGetCurrentSpace = symbol("SLSManagedDisplayGetCurrentSpace", as: (@convention(c) (Int32, CFString) -> UInt64).self)
+        static let spaceGetType = symbol("SLSSpaceGetType", as: (@convention(c) (Int32, UInt64) -> Int32).self)
+        static let getActiveSpace = symbol("CGSGetActiveSpace", as: (@convention(c) (Int32) -> UInt64).self)
+    }
+
+    /// Returns the SkyLight `CGSSpaceType` for the active Space on `displayID` (`0` = desktop,
+    /// `4` = native Full Screen / Split View, `2` = system), or `nil` if unavailable.
+    static func currentSpaceType(on displayID: CGDirectDisplayID) -> Int32? {
+        guard let mainConn = SkyLightSpaces.mainConnectionID,
+              let getType = SkyLightSpaces.spaceGetType else {
+            return nil
+        }
+        let conn = mainConn()
+        var spaceID: UInt64 = 0
+        if let getCurSpace = SkyLightSpaces.managedDisplayGetCurrentSpace {
+            if let uuidRef = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+               let uuidStr = CFUUIDCreateString(nil, uuidRef) {
+                spaceID = getCurSpace(conn, uuidStr)
+            }
+            if spaceID == 0 {
+                spaceID = getCurSpace(conn, "Main" as CFString)
+            }
+        }
+        if spaceID == 0, let getActive = SkyLightSpaces.getActiveSpace {
+            spaceID = getActive(conn)
+        }
+        guard spaceID != 0 else { return nil }
+        return getType(conn, spaceID)
+    }
+
+    static func isFullScreenOrSystemSpace(on displayID: CGDirectDisplayID) -> Bool {
+        !WindowLayerEngine.allowsLayerSwipe(spaceType: currentSpaceType(on: displayID))
+    }
+
     /// Returns the NSScreen currently containing the mouse pointer (or main screen fallback).
     @MainActor
     static func activeScreen() -> NSScreen? {
@@ -458,7 +507,11 @@ enum LiveWindowInspector {
     }
 
     /// Lists visible normal windows on `displayID` in exact front-to-back Z-order.
+    /// Returns an empty list on native macOS Full Screen or system Spaces.
     static func visibleWindows(on displayID: CGDirectDisplayID) -> [WindowDescriptor] {
+        guard !isFullScreenOrSystemSpace(on: displayID) else {
+            return []
+        }
         let displayBounds = CGDisplayBounds(displayID)
         let ownPID = ProcessInfo.processInfo.processIdentifier
 

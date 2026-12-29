@@ -156,7 +156,10 @@ final class LayerSwipeTweak: ObservableObject {
             let displayID = LiveWindowInspector.displayID(for: screen)
             let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
             currentLayerCount = liveLayers.count
-            guard liveLayers.count >= 2 else { return }
+            guard liveLayers.count >= 2 else {
+                animator.clearPrewarm()
+                return
+            }
 
             animator.prewarmScene(
                 screen: screen,
@@ -209,7 +212,10 @@ final class LayerSwipeTweak: ObservableObject {
                 let displayID = LiveWindowInspector.displayID(for: screen)
                 let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
                 currentLayerCount = liveLayers.count
-                guard liveLayers.count >= 2 else { return }
+                guard liveLayers.count >= 2 else {
+                    animator.clearPrewarm()
+                    return
+                }
                 let prepared = burstTracker.prepareSwipe(for: liveLayers, direction: pendingDir, now: CACurrentMediaTime())
                 activeLayers = prepared.layers
                 activeScreenWidth = screen.frame.width
@@ -335,7 +341,9 @@ final class LayerSwipeTweak: ObservableObject {
         let screen: NSScreen
         let displayID: CGDirectDisplayID
         let liveLayers: [WindowLayer]
-        if let cached, CACurrentMediaTime() - cached.timestamp < 0.4 {
+        if let cached,
+           CACurrentMediaTime() - cached.timestamp < 0.4,
+           !LiveWindowInspector.isFullScreenOrSystemSpace(on: cached.displayID) {
             screen = cached.screen
             displayID = cached.displayID
             liveLayers = cached.layers
@@ -414,7 +422,9 @@ final class LayerSwipeTweak: ObservableObject {
         let screen: NSScreen
         let displayID: CGDirectDisplayID
         let liveLayers: [WindowLayer]
-        if let cached, CACurrentMediaTime() - cached.timestamp < 0.4 {
+        if let cached,
+           CACurrentMediaTime() - cached.timestamp < 0.4,
+           !LiveWindowInspector.isFullScreenOrSystemSpace(on: cached.displayID) {
             screen = cached.screen
             displayID = cached.displayID
             liveLayers = cached.layers

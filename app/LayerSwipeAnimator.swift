@@ -486,7 +486,7 @@ final class LayerSwipeAnimator {
         window.ignoresMouseEvents = true
         window.sharingType = .none
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.normalWindow)) + 1)
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         let rootView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
         rootView.wantsLayer = true
