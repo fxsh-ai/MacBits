@@ -17,17 +17,17 @@ private final class PassiveOverlayWindow: NSWindow {
 final class LayerSwipeAnimator {
     private static let stepPoints: CGFloat = LayerScrubMath.defaultStepPoints
 
-    private struct CapturedWindow: @unchecked Sendable {
+    struct CapturedWindow: @unchecked Sendable {
         let image: CGImage
         let localFrame: CGRect
     }
 
-    private struct CapturedLayerSnapshot: @unchecked Sendable {
+    struct CapturedLayerSnapshot: @unchecked Sendable {
         let windowIDs: [CGWindowID]
         let windows: [CapturedWindow]
     }
 
-    private struct CapturedScene: @unchecked Sendable {
+    struct CapturedScene: @unchecked Sendable {
         let displayID: CGDirectDisplayID
         let layerWindowIDs: [[CGWindowID]]
         let wallpaper: CGImage
@@ -38,12 +38,14 @@ final class LayerSwipeAnimator {
         let id = UUID()
         let displayID: CGDirectDisplayID
         let layerWindowIDs: [[CGWindowID]]
+        let createdAt: CFTimeInterval
         var scene: CapturedScene?
         var task: Task<CapturedScene?, Never>?
 
-        init(displayID: CGDirectDisplayID, layerWindowIDs: [[CGWindowID]]) {
+        init(displayID: CGDirectDisplayID, layerWindowIDs: [[CGWindowID]], createdAt: CFTimeInterval = CACurrentMediaTime()) {
             self.displayID = displayID
             self.layerWindowIDs = layerWindowIDs
+            self.createdAt = createdAt
         }
 
         func cancel() {
@@ -56,7 +58,9 @@ final class LayerSwipeAnimator {
         let screen: NSScreen
         let displayID: CGDirectDisplayID
         let layers: [WindowLayer]
+        let originWindowIDs: [CGWindowID]?
 
+        var capturedScene: CapturedScene?
         var isSceneReady: Bool = false
         var isFinishing: Bool = false
         var latestTranslationX: CGFloat = 0
@@ -68,7 +72,8 @@ final class LayerSwipeAnimator {
 
         var targetSteps: Int = 0
         var committedSteps: Int = 0
-        var pendingReorders: Int = 0
+        var appliedArbitraryOrder: Bool = false
+        var pendingReorderTokens: Set<UUID> = []
         var settleAnimDone: Bool = false
     }
 
@@ -80,26 +85,32 @@ final class LayerSwipeAnimator {
         let duration: CFTimeInterval
         let initialSlope: CGFloat
         let waitOneFrame: Bool
+        let promoteStartOpacity: CGFloat
         let onComplete: @MainActor () -> Void
     }
 
     private var prewarm: PrewarmState?
     private var active: ActiveSession?
     private var captureTask: Task<Void, Never>?
+    private var captureFallbackWorkItem: DispatchWorkItem?
     private var finishSafetyWorkItem: DispatchWorkItem?
-    private var activeReorderCount: Int = 0
+    private var activeReorderTokens: Set<UUID> = []
     private var displayLink: CADisplayLink?
     private var displayLinkDriver: DisplayLinkDriver?
 
     private var overlayWindow: PassiveOverlayWindow?
     private var backdropLayer: CALayer?
     private var layerContainers: [CALayer] = []
+    private var originPromoteLayer: CALayer?
+    private var originPromoteFrontIndex: Int?
+    private var originPromoteSlot1Index: Int?
 
     var onIdle: (@MainActor () -> Void)?
+    var onCommitLanded: (@MainActor ([CGWindowID]) -> Void)?
 
     /// True while any window-reorder AX work is running OR while a finishing settle animation is still on screen.
     var isBusy: Bool {
-        if activeReorderCount > 0 { return true }
+        if !activeReorderTokens.isEmpty { return true }
         if let current = active, current.isFinishing { return true }
         return false
     }
@@ -108,7 +119,17 @@ final class LayerSwipeAnimator {
         displayLink?.invalidate()
         prewarm?.cancel()
         captureTask?.cancel()
+        captureFallbackWorkItem?.cancel()
         finishSafetyWorkItem?.cancel()
+    }
+
+    nonisolated static func isPrewarmFresh(
+        createdAt: CFTimeInterval,
+        now: CFTimeInterval,
+        maxAge: CFTimeInterval = 1.5
+    ) -> Bool {
+        let age = now - createdAt
+        return age >= 0 && age <= maxAge
     }
 
     static func isScreenRecordingGranted() -> Bool {
@@ -147,7 +168,7 @@ final class LayerSwipeAnimator {
         useLiveAnimation: Bool
     ) {
         clearPrewarm()
-        guard active == nil, activeReorderCount == 0, layers.count >= 2 else { return }
+        guard active == nil, activeReorderTokens.isEmpty, layers.count >= 2 else { return }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard useLiveAnimation, !reduceMotion, Self.isScreenRecordingGranted() else { return }
 
@@ -182,39 +203,28 @@ final class LayerSwipeAnimator {
         guard let current = active, !current.isFinishing, let endState = current.pendingEnd else { return }
         captureTask?.cancel()
         captureTask = nil
+        captureFallbackWorkItem?.cancel()
+        captureFallbackWorkItem = nil
         finishSafetyWorkItem?.cancel()
         finishSafetyWorkItem = nil
         active = nil
         tearDownOverlay()
 
-        let progress = LayerScrubMath.signedProgress(
-            translationPoints: endState.translationX,
-            layerCount: current.layers.count,
-            stepPoints: Self.stepPoints
-        )
-        let targetSteps = LayerScrubMath.targetStepsOnRelease(
-            progress: progress,
-            velocityPointsPerSec: endState.velocityX,
-            layerCount: current.layers.count,
-            stepPoints: Self.stepPoints
-        )
-        let effectiveRotation = LayerScrubMath.wrappedIndex(targetSteps, layerCount: current.layers.count)
-        if effectiveRotation > 0 {
-            activeReorderCount += 1
-            WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: current.layers) { [weak self] in
-                guard let self else { return }
-                self.activeReorderCount = max(0, self.activeReorderCount - 1)
-                self.notifyIdleIfReady()
-            }
-        }
+        commitFallbackOrder(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
     }
 
     func cancelAll() {
         clearPrewarm()
         captureTask?.cancel()
         captureTask = nil
+        captureFallbackWorkItem?.cancel()
+        captureFallbackWorkItem = nil
         finishSafetyWorkItem?.cancel()
         finishSafetyWorkItem = nil
+        if active != nil || !activeReorderTokens.isEmpty {
+            WindowRaiser.cancelPendingReorders()
+        }
+        activeReorderTokens.removeAll()
         active = nil
         tearDownOverlay()
     }
@@ -246,7 +256,8 @@ final class LayerSwipeAnimator {
         let startProgress = current.displayedVisualProgress
         let targetProgress = CGFloat(newTarget)
         let remaining = abs(targetProgress - startProgress)
-        let duration = max(0.18, min(0.32, 0.24 * Double(remaining)))
+        let minDuration = originPromoteLayer != nil ? 0.22 : 0.18
+        let duration = max(minDuration, min(0.32, 0.24 * Double(remaining)))
 
         startDisplayLink(
             sessionID: sessionID,
@@ -266,7 +277,8 @@ final class LayerSwipeAnimator {
         displayID: CGDirectDisplayID,
         initialDirection: SwipeDirection = .right,
         layers: [WindowLayer],
-        useLiveAnimation: Bool
+        useLiveAnimation: Bool,
+        originWindowIDs: [CGWindowID]? = nil
     ) {
         _ = initialDirection
         let savedPrewarm = prewarm
@@ -274,6 +286,8 @@ final class LayerSwipeAnimator {
 
         captureTask?.cancel()
         captureTask = nil
+        captureFallbackWorkItem?.cancel()
+        captureFallbackWorkItem = nil
         finishSafetyWorkItem?.cancel()
         finishSafetyWorkItem = nil
         active = nil
@@ -289,7 +303,8 @@ final class LayerSwipeAnimator {
             id: sessionID,
             screen: screen,
             displayID: displayID,
-            layers: layers
+            layers: layers,
+            originWindowIDs: originWindowIDs
         )
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -299,7 +314,12 @@ final class LayerSwipeAnimator {
         }
 
         let allWindowIDs = layers.map(\.windowIDs)
-        let matchesPrewarm = (savedPrewarm?.displayID == displayID && savedPrewarm?.layerWindowIDs == allWindowIDs)
+        let now = CACurrentMediaTime()
+        let matchesPrewarm = savedPrewarm.map {
+            $0.displayID == displayID
+                && $0.layerWindowIDs == allWindowIDs
+                && Self.isPrewarmFresh(createdAt: $0.createdAt, now: now)
+        } ?? false
         if !matchesPrewarm {
             savedPrewarm?.cancel()
         }
@@ -318,7 +338,11 @@ final class LayerSwipeAnimator {
         captureTask = Task { [weak self] in
             let scene: CapturedScene?
             if let existing = adoptedTask {
-                scene = await existing.value
+                scene = await withTaskCancellationHandler {
+                    await existing.value
+                } onCancel: {
+                    existing.cancel()
+                }
             } else {
                 scene = await Self.captureFullScene(
                     displayID: displayID,
@@ -330,10 +354,12 @@ final class LayerSwipeAnimator {
 
             guard let self, let current = self.active, current.id == sessionID else { return }
             self.captureTask = nil
+            self.captureFallbackWorkItem?.cancel()
+            self.captureFallbackWorkItem = nil
 
             guard let scene else {
                 if let endState = current.pendingEnd {
-                    self.finishFallback(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
+                    self.commitFallbackOrder(current: current, translationX: endState.translationX, velocityX: endState.velocityX)
                     self.active = nil
                 }
                 return
@@ -403,9 +429,10 @@ final class LayerSwipeAnimator {
             if captureTask != nil {
                 current.pendingEnd = (translationX, velocityX)
                 active = current
+                scheduleCaptureFallbackTimeout(sessionID: current.id)
                 return
             }
-            finishFallback(current: current, translationX: translationX, velocityX: velocityX)
+            commitFallbackOrder(current: current, translationX: translationX, velocityX: velocityX)
             active = nil
             return
         }
@@ -413,11 +440,26 @@ final class LayerSwipeAnimator {
         completeScrub(translationX: translationX, velocityX: velocityX, justMountedOverlay: false)
     }
 
+    private func scheduleCaptureFallbackTimeout(sessionID: UUID) {
+        captureFallbackWorkItem?.cancel()
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.active, current.id == sessionID, !current.isSceneReady else { return }
+            self.captureFallbackWorkItem = nil
+            self.flushPendingCommit()
+        }
+        captureFallbackWorkItem = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: fallback)
+    }
+
     func cancel() {
         clearPrewarm()
         guard let current = active else { return }
         if !current.isSceneReady {
-            cancelAll()
+            if current.pendingEnd != nil {
+                flushPendingCommit()
+            } else {
+                cancelAll()
+            }
             return
         }
         if current.isFinishing { return }
@@ -498,6 +540,7 @@ final class LayerSwipeAnimator {
         CATransaction.commit()
         overlayWindow?.orderFrontRegardless()
 
+        current.capturedScene = scene
         current.isSceneReady = true
         current.displayedVisualProgress = 0
         active = current
@@ -515,6 +558,16 @@ final class LayerSwipeAnimator {
         container.position = CGPoint(x: bounds.midX, y: bounds.midY)
         container.zPosition = zPosition
 
+        populateLayerContainer(container, with: snapshot, scale: scale)
+        return container
+    }
+
+    private func populateLayerContainer(
+        _ container: CALayer,
+        with snapshot: CapturedLayerSnapshot,
+        scale: CGFloat
+    ) {
+        container.sublayers?.forEach { $0.removeFromSuperlayer() }
         for win in snapshot.windows.reversed() {
             let layer = CALayer()
             layer.frame = win.localFrame
@@ -533,7 +586,6 @@ final class LayerSwipeAnimator {
             )
             container.addSublayer(layer)
         }
-        return container
     }
 
     // MARK: - 120fps Pure-GPU Scrub Layout (Zero AX Calls)
@@ -559,7 +611,7 @@ final class LayerSwipeAnimator {
         }
     }
 
-    private func applyScrubLayout(progress: CGFloat, applyDetent: Bool) {
+    private func applyScrubLayout(progress: CGFloat, applyDetent: Bool, promoteOpacity: Float? = nil) {
         let total = layerContainers.count
         guard total >= 2 else { return }
 
@@ -611,6 +663,15 @@ final class LayerSwipeAnimator {
             }
         }
 
+        if let promote = originPromoteLayer,
+           let frontIdx = originPromoteFrontIndex,
+           layerContainers.indices.contains(frontIdx) {
+            promote.zPosition = layerContainers[frontIdx].zPosition - 0.5
+            if let promoteOpacity {
+                promote.opacity = min(1.0, max(0.0, promoteOpacity))
+            }
+        }
+
         CATransaction.commit()
         active?.displayedVisualProgress = visualProgress
     }
@@ -638,7 +699,7 @@ final class LayerSwipeAnimator {
         current.isFinishing = true
         current.targetSteps = targetSteps
         current.committedSteps = 0
-        current.pendingReorders = 0
+        current.pendingReorderTokens = []
         current.settleAnimDone = false
         active = current
 
@@ -646,7 +707,7 @@ final class LayerSwipeAnimator {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
 
-        // Gate 1: Run verified Z-order rotation on a background queue while our opaque 2x overlay hides the desktop.
+        // Gate 1: Run verified Z-order rotation on a background queue while the overlay hides the desktop.
         dispatchDeltaReorder(sessionID: sessionID, newTarget: targetSteps)
         scheduleSafetyTimeout(sessionID: sessionID)
 
@@ -655,7 +716,8 @@ final class LayerSwipeAnimator {
         let startProgress = current.displayedVisualProgress
         let targetProgress = CGFloat(targetSteps)
         let remaining = abs(targetProgress - startProgress)
-        let duration = max(0.18, min(0.32, 0.25 * Double(remaining)))
+        let minDuration = originPromoteLayer != nil ? 0.22 : 0.18
+        let duration = max(minDuration, min(0.32, 0.25 * Double(remaining)))
 
         let signedDir: CGFloat = targetProgress >= startProgress ? 1.0 : -1.0
         let directedVelStepsPerSec = (velocityX * signedDir) / Self.stepPoints
@@ -679,7 +741,33 @@ final class LayerSwipeAnimator {
         let delta = newTarget - current.committedSteps
         let effectiveRotation = LayerScrubMath.wrappedIndex(delta, layerCount: current.layers.count)
         let baseLayers = WindowLayerEngine.rotated(current.layers, by: current.committedSteps)
+        let pureOrder = WindowLayerEngine.rotated(current.layers, by: newTarget)
+        let desiredOrder = WindowLayerEngine.rotatedWithOriginAdjacent(
+            current.layers,
+            by: newTarget,
+            originWindowIDs: current.originWindowIDs
+        )
+        let isReordered = desiredOrder.map(\.windowIDs) != pureOrder.map(\.windowIDs)
+        let needsArbitraryOrder = current.appliedArbitraryOrder || isReordered
+
         current.committedSteps = newTarget
+        if let landedIDs = desiredOrder.first?.windowIDs, newTarget != 0 {
+            onCommitLanded?(landedIDs)
+        }
+
+        if isReordered {
+            mountOriginPromoteLayer(for: desiredOrder, targetSteps: newTarget, in: current)
+        } else {
+            clearOriginPromoteLayer()
+        }
+
+        if needsArbitraryOrder {
+            current.appliedArbitraryOrder = true
+            runTrackedSessionReorder(sessionID: sessionID, current: &current) { completion in
+                WindowRaiser.applyLayerOrder(desiredOrder, completion: completion)
+            }
+            return
+        }
 
         guard effectiveRotation > 0 else {
             active = current
@@ -687,19 +775,30 @@ final class LayerSwipeAnimator {
             return
         }
 
-        current.pendingReorders += 1
-        active = current
-        activeReorderCount += 1
+        runTrackedSessionReorder(sessionID: sessionID, current: &current) { completion in
+            WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: baseLayers, completion: completion)
+        }
+    }
 
-        WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: baseLayers) { [weak self] in
+    private func runTrackedSessionReorder(
+        sessionID: UUID,
+        current: inout ActiveSession,
+        execute: (@escaping @MainActor @Sendable () -> Void) -> Void
+    ) {
+        let token = UUID()
+        current.pendingReorderTokens.insert(token)
+        active = current
+        activeReorderTokens.insert(token)
+
+        execute { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                 guard let self else { return }
-                self.activeReorderCount = max(0, self.activeReorderCount - 1)
+                self.activeReorderTokens.remove(token)
                 guard var latest = self.active, latest.id == sessionID else {
                     self.notifyIdleIfReady()
                     return
                 }
-                latest.pendingReorders = max(0, latest.pendingReorders - 1)
+                latest.pendingReorderTokens.remove(token)
                 self.active = latest
                 self.tryDismissOverlay(sessionID: sessionID)
                 self.notifyIdleIfReady()
@@ -710,14 +809,16 @@ final class LayerSwipeAnimator {
     private func scheduleSafetyTimeout(sessionID: UUID) {
         finishSafetyWorkItem?.cancel()
         let safety = DispatchWorkItem { [weak self] in
-            guard let self, self.active?.id == sessionID else { return }
-            self.activeReorderCount = 0
+            guard let self, let current = self.active, current.id == sessionID else { return }
+            self.finishSafetyWorkItem = nil
+            // Dismiss the frozen overlay without aborting the bounded AX reorder job mid-flight.
+            self.activeReorderTokens.subtract(current.pendingReorderTokens)
             self.active = nil
             self.tearDownOverlay()
             self.notifyIdleIfReady()
         }
         finishSafetyWorkItem = safety
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: safety)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: safety)
     }
 
     private func markSettleAnimDone(sessionID: UUID) {
@@ -729,7 +830,7 @@ final class LayerSwipeAnimator {
 
     private func tryDismissOverlay(sessionID: UUID) {
         guard let current = active, current.id == sessionID else { return }
-        guard current.settleAnimDone && current.pendingReorders == 0 else { return }
+        guard current.settleAnimDone && current.pendingReorderTokens.isEmpty else { return }
 
         finishSafetyWorkItem?.cancel()
         finishSafetyWorkItem = nil
@@ -788,8 +889,10 @@ final class LayerSwipeAnimator {
         stopDisplayLink()
         applyScrubLayout(progress: startProgress, applyDetent: false)
 
-        guard let window = overlayWindow, duration > 0.001, abs(targetProgress - startProgress) > 0.0005 else {
-            applyScrubLayout(progress: targetProgress, applyDetent: false)
+        guard let window = overlayWindow,
+              duration > 0.001,
+              (abs(targetProgress - startProgress) > 0.0005 || originPromoteLayer != nil) else {
+            applyScrubLayout(progress: targetProgress, applyDetent: false, promoteOpacity: 1.0)
             onComplete()
             return
         }
@@ -802,6 +905,7 @@ final class LayerSwipeAnimator {
             duration: duration,
             initialSlope: initialSlope,
             waitOneFrame: waitOneFrame,
+            promoteStartOpacity: CGFloat(originPromoteLayer?.opacity ?? 0.0),
             onComplete: onComplete
         )
 
@@ -838,17 +942,80 @@ final class LayerSwipeAnimator {
         if rawT >= 1.0 {
             let completion = driver.onComplete
             stopDisplayLink()
-            applyScrubLayout(progress: driver.targetProgress, applyDetent: false)
+            applyScrubLayout(progress: driver.targetProgress, applyDetent: false, promoteOpacity: 1.0)
             completion()
             return
         }
 
         let easedT = LayerScrubMath.settleCurve(max(0, rawT), initialSlope: driver.initialSlope)
         let currentProgress = driver.startProgress + (driver.targetProgress - driver.startProgress) * easedT
-        applyScrubLayout(progress: currentProgress, applyDetent: false)
+        let promoteOpacity: Float? = originPromoteLayer != nil
+            ? LayerScrubMath.originPromoteOpacity(
+                progress: currentProgress,
+                startProgress: driver.startProgress,
+                targetProgress: driver.targetProgress,
+                rawT: rawT,
+                startOpacity: driver.promoteStartOpacity
+            )
+            : nil
+        applyScrubLayout(progress: currentProgress, applyDetent: false, promoteOpacity: promoteOpacity)
     }
 
-    private func finishFallback(current: ActiveSession, translationX: CGFloat, velocityX: CGFloat) {
+    /// Mounts a lightweight dissolve copy of the promoted slot-1 layer (reusing the already-captured
+    /// snapshot) directly behind the landed front layer (`frontZ - 0.5`) so reordering glides
+    /// smoothly over the settle curve without a 1-frame Z-pop or blinking non-overlapping regions.
+    private func mountOriginPromoteLayer(for desiredOrder: [WindowLayer], targetSteps: Int, in current: ActiveSession) {
+        guard desiredOrder.count >= 2,
+              let scene = current.capturedScene,
+              let rootLayer = overlayWindow?.contentView?.layer,
+              let frontIdx = current.layers.firstIndex(where: { $0.windowIDs == desiredOrder[0].windowIDs }),
+              let slot1Idx = current.layers.firstIndex(where: { $0.windowIDs == desiredOrder[1].windowIDs }),
+              layerContainers.indices.contains(frontIdx),
+              scene.layers.indices.contains(slot1Idx) else {
+            clearOriginPromoteLayer()
+            return
+        }
+
+        let frontZ = layerContainers[frontIdx].zPosition
+        if let existing = originPromoteLayer, originPromoteSlot1Index == slot1Idx {
+            originPromoteFrontIndex = frontIdx
+            let canKeepOpacity = targetSteps > 0
+                || current.displayedVisualProgress <= CGFloat(targetSteps) + (1.0 - LayerScrubMath.pullInSwapPoint)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            existing.zPosition = frontZ - 0.5
+            if !canKeepOpacity {
+                existing.opacity = 0.0
+            }
+            CATransaction.commit()
+            return
+        }
+
+        clearOriginPromoteLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let promote = makeLayerContainer(
+            snapshot: scene.layers[slot1Idx],
+            bounds: CGRect(origin: .zero, size: current.screen.frame.size),
+            scale: current.screen.backingScaleFactor,
+            zPosition: frontZ - 0.5
+        )
+        promote.opacity = 0.0
+        rootLayer.addSublayer(promote)
+        CATransaction.commit()
+        originPromoteLayer = promote
+        originPromoteFrontIndex = frontIdx
+        originPromoteSlot1Index = slot1Idx
+    }
+
+    private func clearOriginPromoteLayer() {
+        originPromoteLayer?.removeFromSuperlayer()
+        originPromoteLayer = nil
+        originPromoteFrontIndex = nil
+        originPromoteSlot1Index = nil
+    }
+
+    private func commitFallbackOrder(current: ActiveSession, translationX: CGFloat, velocityX: CGFloat) {
         let progress = LayerScrubMath.signedProgress(
             translationPoints: translationX,
             layerCount: current.layers.count,
@@ -860,12 +1027,35 @@ final class LayerSwipeAnimator {
             layerCount: current.layers.count,
             stepPoints: Self.stepPoints
         )
+        guard targetSteps != 0 else { return }
+
+        let pureOrder = WindowLayerEngine.rotated(current.layers, by: targetSteps)
+        let desiredOrder = WindowLayerEngine.rotatedWithOriginAdjacent(
+            current.layers,
+            by: targetSteps,
+            originWindowIDs: current.originWindowIDs
+        )
+        if let landedIDs = desiredOrder.first?.windowIDs {
+            onCommitLanded?(landedIDs)
+        }
+
+        let token = UUID()
+        if desiredOrder.map(\.windowIDs) != pureOrder.map(\.windowIDs) {
+            activeReorderTokens.insert(token)
+            WindowRaiser.applyLayerOrder(desiredOrder) { [weak self] in
+                guard let self else { return }
+                self.activeReorderTokens.remove(token)
+                self.notifyIdleIfReady()
+            }
+            return
+        }
+
         let effectiveRotation = LayerScrubMath.wrappedIndex(targetSteps, layerCount: current.layers.count)
         if effectiveRotation > 0 {
-            activeReorderCount += 1
+            activeReorderTokens.insert(token)
             WindowRaiser.rotateFrontLayersToBack(count: effectiveRotation, in: current.layers) { [weak self] in
                 guard let self else { return }
-                self.activeReorderCount = max(0, self.activeReorderCount - 1)
+                self.activeReorderTokens.remove(token)
                 self.notifyIdleIfReady()
             }
         }
@@ -873,6 +1063,7 @@ final class LayerSwipeAnimator {
 
     private func tearDownOverlay() {
         stopDisplayLink()
+        clearOriginPromoteLayer()
         for c in layerContainers {
             c.removeAllAnimations()
         }
@@ -907,7 +1098,7 @@ final class LayerSwipeAnimator {
                 return nil
             }
 
-            let byID = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
+            let byID = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
             let allNormalIDs = Set(allLayerWindowIDs.flatMap { $0 })
             let excludedAll = content.windows.filter { allNormalIDs.contains($0.windowID) || $0.windowLayer > 0 }
             let displayBounds = CGDisplayBounds(displayID)
@@ -921,7 +1112,7 @@ final class LayerSwipeAnimator {
             )
 
             let total = allLayerWindowIDs.count
-            let capturedPairs: [(Int, CapturedLayerSnapshot)] = try await withThrowingTaskGroup(
+            let capturedPairs: [(Int, CapturedLayerSnapshot)] = await withTaskGroup(
                 of: (Int, CapturedLayerSnapshot).self
             ) { group in
                 for layerIdx in 0..<total {
@@ -929,7 +1120,7 @@ final class LayerSwipeAnimator {
                     let scWins = ids.compactMap { byID[$0] }
                     guard !scWins.isEmpty else { continue }
                     group.addTask {
-                        let snap = try await captureWindowGroup(
+                        let snap = await captureWindowGroup(
                             scWindows: scWins,
                             windowIDs: ids,
                             displayBounds: displayBounds,
@@ -940,7 +1131,7 @@ final class LayerSwipeAnimator {
                 }
                 var results: [(Int, CapturedLayerSnapshot)] = []
                 results.reserveCapacity(total)
-                for try await pair in group {
+                for await pair in group {
                     results.append(pair)
                 }
                 return results
@@ -995,8 +1186,8 @@ final class LayerSwipeAnimator {
         windowIDs: [CGWindowID],
         displayBounds: CGRect,
         scale: CGFloat
-    ) async throws -> CapturedLayerSnapshot {
-        let captured: [CapturedWindow] = try await withThrowingTaskGroup(of: (Int, CapturedWindow).self) { group in
+    ) async -> CapturedLayerSnapshot {
+        let captured: [CapturedWindow] = await withTaskGroup(of: (Int, CapturedWindow?).self) { group in
             for (idx, scWin) in scWindows.enumerated() {
                 group.addTask {
                     let filter = SCContentFilter(desktopIndependentWindow: scWin)
@@ -1007,13 +1198,15 @@ final class LayerSwipeAnimator {
                     config.shouldBeOpaque = false
                     config.ignoreShadowsSingleWindow = true
                     config.captureResolution = .best
-                    let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                    guard let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
+                        return (idx, nil)
+                    }
                     let localFrame = WindowLayerEngine.quartzToLocalAppKitFrame(scWin.frame, inDisplayQuartzBounds: displayBounds)
                     return (idx, CapturedWindow(image: img, localFrame: localFrame))
                 }
             }
             var ordered = Array<CapturedWindow?>(repeating: nil, count: scWindows.count)
-            for try await (idx, cap) in group {
+            for await (idx, cap) in group {
                 ordered[idx] = cap
             }
             return ordered.compactMap { $0 }

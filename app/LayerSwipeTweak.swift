@@ -35,12 +35,15 @@ final class LayerSwipeTweak: ObservableObject {
 
     private let tracker = MultitouchTracker()
     private let animator = LayerSwipeAnimator()
+    private var burstTracker = SwipeBurstTracker()
 
     private var activeLayers: [WindowLayer] = []
     private var activeScreenWidth: CGFloat = 1440
     private var queuedRapidDirections: [SwipeDirection] = []
     private var busySwipeDirection: SwipeDirection?
+    private var lateStartDeltaBase: Double = 0
     private var prewarmedExternal: (displayID: CGDirectDisplayID, screen: NSScreen, layers: [WindowLayer], timestamp: CFTimeInterval)?
+    private var spaceChangeObserver: NSObjectProtocol?
 
     init() {
         let defaults = UserDefaults.standard
@@ -57,8 +60,23 @@ final class LayerSwipeTweak: ObservableObject {
         tracker.onEvent = { [weak self] event in
             self?.handleSwipeEvent(event)
         }
+        tracker.onSystemInterrupt = { [weak self] in
+            self?.cancelAllSessionsAndClearCaches()
+        }
         animator.onIdle = { [weak self] in
             self?.drainQueuedRapidSwipeIfNeeded()
+        }
+        animator.onCommitLanded = { [weak self] landedIDs in
+            self?.burstTracker.recordCommit(landedFrontWindowIDs: landedIDs, now: CACurrentMediaTime())
+        }
+        spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cancelAllSessionsAndClearCaches()
+            }
         }
 
         refreshStatus()
@@ -68,6 +86,9 @@ final class LayerSwipeTweak: ObservableObject {
     }
 
     deinit {
+        if let obs = spaceChangeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         tracker.stop()
     }
 
@@ -79,10 +100,22 @@ final class LayerSwipeTweak: ObservableObject {
     func stop() {
         tracker.stop()
         animator.cancelAll()
+        burstTracker.reset()
         activeLayers = []
         queuedRapidDirections = []
         busySwipeDirection = nil
+        lateStartDeltaBase = 0
         attachedTrackpadCount = 0
+    }
+
+    private func cancelAllSessionsAndClearCaches() {
+        prewarmedExternal = nil
+        activeLayers = []
+        queuedRapidDirections = []
+        busySwipeDirection = nil
+        lateStartDeltaBase = 0
+        burstTracker.reset()
+        animator.cancelAll()
     }
 
     func refreshStatus() {
@@ -116,8 +149,8 @@ final class LayerSwipeTweak: ObservableObject {
 
         switch event {
         case .touchedDown:
-            guard !animator.isBusy else { return }
             animator.flushPendingCommit()
+            guard !animator.isBusy else { return }
             guard WindowRaiser.isAccessibilityGranted() else { return }
             guard let screen = LiveWindowInspector.activeScreen() else { return }
             let displayID = LiveWindowInspector.displayID(for: screen)
@@ -133,13 +166,14 @@ final class LayerSwipeTweak: ObservableObject {
             )
 
         case .began(let direction, let normalizedDeltaX):
+            animator.flushPendingCommit()
             if animator.isBusy {
                 busySwipeDirection = direction
                 return
             }
             queuedRapidDirections.removeAll()
             busySwipeDirection = nil
-            animator.flushPendingCommit()
+            lateStartDeltaBase = 0
             guard WindowRaiser.isAccessibilityGranted() else {
                 accessibilityGranted = false
                 return
@@ -153,28 +187,55 @@ final class LayerSwipeTweak: ObservableObject {
                 return
             }
 
-            activeLayers = liveLayers
+            let prepared = burstTracker.prepareSwipe(for: liveLayers, direction: direction, now: CACurrentMediaTime())
+            activeLayers = prepared.layers
             activeScreenWidth = screen.frame.width
 
             animator.beginScrub(
                 screen: screen,
                 displayID: displayID,
                 initialDirection: direction,
-                layers: liveLayers,
-                useLiveAnimation: useLiveAnimation
+                layers: prepared.layers,
+                useLiveAnimation: useLiveAnimation,
+                originWindowIDs: prepared.originWindowIDs
             )
             animator.update(translationX: normalizedToPoints(normalizedDeltaX), velocityX: 0)
 
         case .changed(let normalizedDeltaX, let normalizedVelocityX):
+            if activeLayers.count < 2, let pendingDir = busySwipeDirection, !animator.isBusy {
+                busySwipeDirection = nil
+                guard WindowRaiser.isAccessibilityGranted(),
+                      let screen = LiveWindowInspector.activeScreen() else { return }
+                let displayID = LiveWindowInspector.displayID(for: screen)
+                let liveLayers = LiveWindowInspector.currentLayers(on: displayID)
+                currentLayerCount = liveLayers.count
+                guard liveLayers.count >= 2 else { return }
+                let prepared = burstTracker.prepareSwipe(for: liveLayers, direction: pendingDir, now: CACurrentMediaTime())
+                activeLayers = prepared.layers
+                activeScreenWidth = screen.frame.width
+                lateStartDeltaBase = normalizedDeltaX
+                animator.beginScrub(
+                    screen: screen,
+                    displayID: displayID,
+                    initialDirection: pendingDir,
+                    layers: prepared.layers,
+                    useLiveAnimation: useLiveAnimation,
+                    originWindowIDs: prepared.originWindowIDs
+                )
+            }
             guard activeLayers.count >= 2 else { return }
             animator.update(
-                translationX: normalizedToPoints(normalizedDeltaX),
+                translationX: normalizedToPoints(normalizedDeltaX - lateStartDeltaBase),
                 velocityX: normalizedToPoints(normalizedVelocityX)
             )
 
         case .ended(let normalizedDeltaX, let normalizedVelocityX):
             if let queuedDir = busySwipeDirection {
                 busySwipeDirection = nil
+                lateStartDeltaBase = 0
+                guard abs(normalizedDeltaX) >= 0.015 || abs(normalizedVelocityX) >= 0.45 else {
+                    return
+                }
                 let dir: SwipeDirection
                 if abs(normalizedDeltaX) >= 0.01 {
                     dir = normalizedDeltaX >= 0 ? .right : .left
@@ -187,15 +248,18 @@ final class LayerSwipeTweak: ObservableObject {
                 return
             }
             guard activeLayers.count >= 2 else { return }
+            let adjustedDelta = normalizedDeltaX - lateStartDeltaBase
             activeLayers = []
+            lateStartDeltaBase = 0
             animator.end(
-                translationX: normalizedToPoints(normalizedDeltaX),
+                translationX: normalizedToPoints(adjustedDelta),
                 velocityX: normalizedToPoints(normalizedVelocityX)
             )
 
         case .quickFlick(let direction):
             activeLayers = []
             busySwipeDirection = nil
+            lateStartDeltaBase = 0
             if animator.retargetFinishingSwipe(direction: direction) {
                 return
             }
@@ -208,6 +272,7 @@ final class LayerSwipeTweak: ObservableObject {
         case .cancelled:
             activeLayers = []
             busySwipeDirection = nil
+            lateStartDeltaBase = 0
             animator.cancel()
         }
     }
@@ -228,8 +293,8 @@ final class LayerSwipeTweak: ObservableObject {
 
     func prewarmExternalGesture() {
         prewarmedExternal = nil
-        guard !animator.isBusy else { return }
         animator.flushPendingCommit()
+        guard !animator.isBusy else { return }
         guard WindowRaiser.isAccessibilityGranted() else { return }
         guard let screen = LiveWindowInspector.activeScreen() else { return }
         let displayID = LiveWindowInspector.displayID(for: screen)
@@ -255,13 +320,13 @@ final class LayerSwipeTweak: ObservableObject {
         let cached = prewarmedExternal
         prewarmedExternal = nil
 
+        animator.flushPendingCommit()
         if animator.isBusy {
             busySwipeDirection = direction
             return
         }
         queuedRapidDirections.removeAll()
         busySwipeDirection = nil
-        animator.flushPendingCommit()
         guard WindowRaiser.isAccessibilityGranted() else {
             accessibilityGranted = false
             return
@@ -286,15 +351,17 @@ final class LayerSwipeTweak: ObservableObject {
             return
         }
 
-        activeLayers = liveLayers
+        let prepared = burstTracker.prepareSwipe(for: liveLayers, direction: direction, now: CACurrentMediaTime())
+        activeLayers = prepared.layers
         activeScreenWidth = screen.frame.width
 
         animator.beginScrub(
             screen: screen,
             displayID: displayID,
             initialDirection: direction,
-            layers: liveLayers,
-            useLiveAnimation: useLiveAnimation
+            layers: prepared.layers,
+            useLiveAnimation: useLiveAnimation,
+            originWindowIDs: prepared.originWindowIDs
         )
         animator.update(translationX: 0, velocityX: 0)
     }
@@ -334,11 +401,11 @@ final class LayerSwipeTweak: ObservableObject {
         if animator.retargetFinishingSwipe(direction: direction) {
             return
         }
+        animator.flushPendingCommit()
         if animator.isBusy {
             enqueueRapidSwipe(direction)
             return
         }
-        animator.flushPendingCommit()
         guard WindowRaiser.isAccessibilityGranted() else {
             accessibilityGranted = false
             return
@@ -363,6 +430,7 @@ final class LayerSwipeTweak: ObservableObject {
             return
         }
 
+        let prepared = burstTracker.prepareSwipe(for: liveLayers, direction: direction, now: CACurrentMediaTime())
         activeLayers = []
         activeScreenWidth = screen.frame.width
 
@@ -370,8 +438,9 @@ final class LayerSwipeTweak: ObservableObject {
             screen: screen,
             displayID: displayID,
             initialDirection: direction,
-            layers: liveLayers,
-            useLiveAnimation: useLiveAnimation
+            layers: prepared.layers,
+            useLiveAnimation: useLiveAnimation,
+            originWindowIDs: prepared.originWindowIDs
         )
         let sign = CGFloat(direction.rawValue)
         // Progress ~0.23 (< 0.35) + crisp flick velocity -> uses the full smooth 0.24s glide for 1 layer.

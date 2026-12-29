@@ -127,6 +127,106 @@ enum WindowLayerEngine {
     static func rotatedBackToFront(_ layers: [WindowLayer]) -> [WindowLayer] {
         rotated(layers, by: -1)
     }
+
+    /// Moves a single element from `sourceIndex` to `destinationIndex` while preserving all other elements' order.
+    static func moved<T>(_ items: [T], from sourceIndex: Int, to destinationIndex: Int) -> [T] {
+        guard items.count >= 2,
+              items.indices.contains(sourceIndex),
+              items.indices.contains(destinationIndex),
+              sourceIndex != destinationIndex else {
+            return items
+        }
+        var updated = items
+        let item = updated.remove(at: sourceIndex)
+        updated.insert(item, at: destinationIndex)
+        return updated
+    }
+
+    /// Rotates `layers` by `steps` (positive = right swipe, negative = left swipe).
+    /// When jumping across 2+ layers in one continuous swipe or continuing a rapid swipe burst
+    /// (`originWindowIDs != layers[0].windowIDs`), places the origin layer directly underneath the
+    /// landed front layer at slot `1` so the two layers sit right next to each other.
+    static func rotatedWithOriginAdjacent(
+        _ layers: [WindowLayer],
+        by steps: Int,
+        originWindowIDs: [CGWindowID]?
+    ) -> [WindowLayer] {
+        guard layers.count >= 2, steps != 0 else { return layers }
+        let rotatedLayers = rotated(layers, by: steps)
+        guard layers.count >= 3, let originIDs = originWindowIDs else {
+            return rotatedLayers
+        }
+        let isSingleNormalSwipe = (abs(steps) == 1 && layers[0].windowIDs == originIDs)
+        guard !isSingleNormalSwipe else {
+            return rotatedLayers
+        }
+        guard rotatedLayers[0].windowIDs != originIDs,
+              let originIdx = rotatedLayers.firstIndex(where: { $0.windowIDs == originIDs }) else {
+            return rotatedLayers
+        }
+        guard originIdx != 1 else {
+            return rotatedLayers
+        }
+        return moved(rotatedLayers, from: originIdx, to: 1)
+    }
+}
+
+/// Tracks the starting layer across rapid consecutive swipes so jumping across 2+ layers
+/// (in one continuous scrub or in quick succession) places the starting layer directly behind
+/// the destination at slot 1 without bouncing back during multi-flick bursts.
+struct SwipeBurstTracker: Equatable, Sendable {
+    private(set) var originWindowIDs: [CGWindowID]?
+    private(set) var lastInteractionTime: CFTimeInterval?
+    let burstWindow: CFTimeInterval
+
+    init(burstWindow: CFTimeInterval = 0.9) {
+        self.burstWindow = burstWindow
+    }
+
+    mutating func reset() {
+        originWindowIDs = nil
+        lastInteractionTime = nil
+    }
+
+    /// Resolves the burst origin and prepares the swipe's working layer order.
+    /// If continuing a rapid right-swipe burst after the origin was already tucked at slot 1,
+    /// moves the origin to the back of the working stack so the next right flick advances to the
+    /// next unseen layer instead of bouncing back to origin.
+    mutating func prepareSwipe(
+        for currentLayers: [WindowLayer],
+        direction: SwipeDirection,
+        now: CFTimeInterval
+    ) -> (layers: [WindowLayer], originWindowIDs: [CGWindowID]?) {
+        guard let currentFront = currentLayers.first?.windowIDs else {
+            reset()
+            return (currentLayers, nil)
+        }
+        if let existing = originWindowIDs,
+           let lastTime = lastInteractionTime,
+           now >= lastTime,
+           (now - lastTime) <= burstWindow,
+           currentLayers.contains(where: { $0.windowIDs == existing }) {
+            if direction == .right,
+               currentLayers.count >= 4,
+               currentLayers[1].windowIDs == existing {
+                let skippingOrigin = WindowLayerEngine.moved(currentLayers, from: 1, to: currentLayers.count - 1)
+                return (skippingOrigin, existing)
+            }
+            return (currentLayers, existing)
+        }
+        originWindowIDs = currentFront
+        lastInteractionTime = now
+        return (currentLayers, currentFront)
+    }
+
+    /// Updates burst timing after landing on `landedFrontWindowIDs`, resetting if we returned to origin.
+    mutating func recordCommit(landedFrontWindowIDs: [CGWindowID], now: CFTimeInterval) {
+        if originWindowIDs == landedFrontWindowIDs {
+            reset()
+        } else if originWindowIDs != nil {
+            lastInteractionTime = now
+        }
+    }
 }
 
 /// Pure math for continuous bidirectional looping 3-finger scrubbing and magnetic detent snapping.
@@ -170,6 +270,33 @@ enum LayerScrubMath {
         guard edge1 > edge0 else { return x >= edge1 ? 1 : 0 }
         let t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
         return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Smooth dissolve opacity (`0...1`) for promoting the burst origin into slot 1 behind the
+    /// landed front layer during settle. On right settles (or left settles already past the
+    /// pull-in swap point) it eases across `rawT`; on left settles starting before the swap point
+    /// it waits until the incoming front layer crosses ahead of the stack (`pullInSwapPoint`) so
+    /// the promoted layer never pops in front mid-settle.
+    static func originPromoteOpacity(
+        progress: CGFloat,
+        startProgress: CGFloat,
+        targetProgress: CGFloat,
+        rawT: CGFloat,
+        startOpacity: CGFloat = 0.0
+    ) -> Float {
+        let clampedStart = min(1.0, max(0.0, startOpacity))
+        if rawT >= 1.0 { return 1.0 }
+        if targetProgress < 0 {
+            let crossProgress = targetProgress + (1.0 - pullInSwapPoint)
+            if startProgress > crossProgress {
+                guard progress <= crossProgress else { return 0.0 }
+                let span = crossProgress - targetProgress
+                let linear = span > 0.0005 ? min(1.0, max(0.0, (crossProgress - progress) / span)) : 1.0
+                return Float(smoothstep(edge0: 0.0, edge1: 1.0, x: linear))
+            }
+        }
+        let u = smoothstep(edge0: 0.0, edge1: 1.0, x: rawT)
+        return Float(clampedStart + (1.0 - clampedStart) * u)
     }
 
     /// Monotonic cubic Hermite curve from 0 to 1 with configurable launch slope (`0...2.4`) and cushioned 0-velocity landing.
@@ -233,8 +360,8 @@ enum LayerScrubMath {
 
     /// Continuous card-deck reverse pose for pulling a back layer onto the front during a left swipe.
     /// Phase A (`0..<pullInSwapPoint`): glides out to the left from behind the stack starting at
-    /// `x = 0, opacity = 1` (zero frame-1 teleport).
-    /// Phase B (`pullInSwapPoint...1`): pops in front of the stack at the peak and glides home to `x = 0`.
+    /// `x = 0, opacity = 1` (zero frame-1 teleport) and reaches `minOpacity` at the swap boundary.
+    /// Phase B (`pullInSwapPoint...1`): crosses in front at the peak and glides home to `x = 0`.
     static func pullInPose(
         eased: CGFloat,
         peakOffset: CGFloat = 260,

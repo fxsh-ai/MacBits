@@ -214,6 +214,11 @@ private func testLayerScrubMath() {
     check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 1, deltaSteps: -2, layerCount: 3) == nil, "Retargeting must not cross zero mid-overlay")
     check(LayerSwipeAnimator.retargetedStepTarget(currentTarget: 6, deltaSteps: 1, layerCount: 3) == nil, "Retargeting must cap queued step magnitude")
 
+    // 4d. Prewarm freshness: accepts recent captures, rejects stale idle captures or backward clock skew.
+    check(LayerSwipeAnimator.isPrewarmFresh(createdAt: 100.0, now: 100.4), "0.4s-old prewarm must be fresh")
+    check(!LayerSwipeAnimator.isPrewarmFresh(createdAt: 100.0, now: 105.0), "5s-old idle prewarm must be rejected as stale")
+    check(!LayerSwipeAnimator.isPrewarmFresh(createdAt: 100.0, now: 99.0), "Backward clock skew must reject prewarm")
+
     // 5. Live card-deck tuck pose: continuous across Z-swap boundary, rests at 0/1, symmetric for left/right.
     let cardStart = LayerScrubMath.cardDeckPose(eased: 0.0, direction: .right)
     let cardBeforeSwap = LayerScrubMath.cardDeckPose(eased: LayerScrubMath.cardDeckSwapPoint - 0.0001, direction: .right)
@@ -469,6 +474,193 @@ private func testThreeFingerRecognizer() {
     check(multiEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "Interleaved frames from another multitouch device must not cancel trackpad swipe; got \(multiEvents)")
     check(multiEvents.contains(where: { if case .ended = $0 { return true }; return false }), "Trackpad swipe must finish cleanly despite second device frames; got \(multiEvents)")
 
+    // 6j. Fast staggered-lift / staggered-landing 3-finger flicks (3->2->1->0, dx=0.015 in 8ms) must emit .quickFlick instead of .cancelled.
+    var staggeredLiftRec = HorizontalThreeFingerRecognizer()
+    _ = staggeredLiftRec.process(touches: threeFingers(0.400, 0.50), timestamp: 0.000)
+    _ = staggeredLiftRec.process(touches: threeFingers(0.415, 0.50), timestamp: 0.008)
+    let staggeredDropTwo = staggeredLiftRec.process(touches: Array(threeFingers(0.430, 0.50).prefix(2)), timestamp: 0.016)
+    let staggeredDropOne = staggeredLiftRec.process(touches: Array(threeFingers(0.440, 0.50).prefix(1)), timestamp: 0.024)
+    check(staggeredDropTwo == nil, "Brief 3->2 drop below lockDistanceX should hold in grace window; got \(String(describing: staggeredDropTwo))")
+    check(
+        staggeredDropOne == .quickFlick(direction: .right),
+        "Fast staggered-lift flick (dx=0.015 in 8ms) must emit .quickFlick(.right) on lift; got \(String(describing: staggeredDropOne))"
+    )
+
+    // 6k. Deliberate swipe that decelerates gently for 2-3 frames before lifting must preserve release momentum to commit +1.
+    var decelRec = HorizontalThreeFingerRecognizer()
+    let decelXs = [0.400, 0.404, 0.409, 0.415, 0.422, 0.429, 0.436, 0.443, 0.450, 0.456, 0.460, 0.463, 0.465, 0.465, 0.465]
+    for (idx, x) in decelXs.enumerated() {
+        _ = decelRec.process(touches: threeFingers(x, 0.50), timestamp: Double(idx) * 0.010)
+    }
+    let decelEnd = decelRec.process(touches: [], timestamp: Double(decelXs.count) * 0.010)
+    if case .ended(let dx, let vx) = decelEnd {
+        let tx = CGFloat(dx) * 1440 * 0.76
+        let vpts = CGFloat(vx) * 1440 * 0.76
+        let prog = LayerScrubMath.signedProgress(translationPoints: tx, layerCount: 3)
+        let steps = LayerScrubMath.targetStepsOnRelease(progress: prog, velocityPointsPerSec: vpts, layerCount: 3)
+        check(steps == 1, "Deliberate 0.065 swipe stopping gently before lift must commit +1; got steps=\(steps) (prog=\(prog), vpts=\(vpts))")
+    } else {
+        check(false, "Deliberate swipe must emit .ended; got \(String(describing: decelEnd))")
+    }
+
+    // 6l. Retrying a 3-finger swipe after a 4-finger gesture while keeping 1 finger on the trackpad (4->1->3) must arm cleanly.
+    var retryAfterFourRec = HorizontalThreeFingerRecognizer()
+    var fourFingers = threeFingers(0.500, 0.50)
+    fourFingers.append(TouchSample(x: 0.600, y: 0.50, isTouching: true))
+    _ = retryAfterFourRec.process(touches: fourFingers, timestamp: 0.000)
+    _ = retryAfterFourRec.process(touches: Array(fourFingers.prefix(2)), timestamp: 0.030)
+    _ = retryAfterFourRec.process(touches: Array(fourFingers.prefix(1)), timestamp: 0.050)
+    let retryTouchDown = retryAfterFourRec.process(touches: threeFingers(0.560, 0.50), timestamp: 0.100)
+    let retryBegan = retryAfterFourRec.process(touches: threeFingers(0.510, 0.50), timestamp: 0.130)
+    check(retryTouchDown == .touchedDown, "3-finger retry after 4->1 transition must arm .touchedDown; got \(String(describing: retryTouchDown))")
+    check(retryBegan == .began(direction: .left, normalizedDeltaX: 0), "3-finger retry after 4->1 transition must lock .began(.left); got \(String(describing: retryBegan))")
+
+    // 6m. Intentional tiny drag followed by a 120ms hold still before lift must still cancel (0 steps).
+    var holdCancelRec = HorizontalThreeFingerRecognizer()
+    _ = holdCancelRec.process(touches: threeFingers(0.400, 0.50), timestamp: 0.000)
+    _ = holdCancelRec.process(touches: threeFingers(0.415, 0.50), timestamp: 0.030)
+    _ = holdCancelRec.process(touches: threeFingers(0.426, 0.50), timestamp: 0.060)
+    _ = holdCancelRec.process(touches: threeFingers(0.436, 0.50), timestamp: 0.100)
+    _ = holdCancelRec.process(touches: threeFingers(0.436, 0.50), timestamp: 0.140)
+    _ = holdCancelRec.process(touches: threeFingers(0.436, 0.50), timestamp: 0.180)
+    _ = holdCancelRec.process(touches: threeFingers(0.436, 0.50), timestamp: 0.220)
+    if case .ended(let dx, let vx) = holdCancelRec.process(touches: [], timestamp: 0.230) {
+        let prog = LayerScrubMath.signedProgress(translationPoints: CGFloat(dx) * 1440 * 0.76, layerCount: 3)
+        let steps = LayerScrubMath.targetStepsOnRelease(progress: prog, velocityPointsPerSec: CGFloat(vx) * 1440 * 0.76, layerCount: 3)
+        check(steps == 0, "Tiny drag + 120ms hold still must cancel to 0; got steps=\(steps) (prog=\(prog), vx=\(vx))")
+    } else {
+        check(false, "Hold-still drag must emit .ended")
+    }
+
+    // 6n. Dragging right then deliberately flicking back left must still cancel cleanly to 0.
+    var revRec = HorizontalThreeFingerRecognizer()
+    _ = revRec.process(touches: threeFingers(0.400, 0.50), timestamp: 0.000)
+    _ = revRec.process(touches: threeFingers(0.426, 0.50), timestamp: 0.025)
+    _ = revRec.process(touches: threeFingers(0.460, 0.50), timestamp: 0.050)
+    _ = revRec.process(touches: threeFingers(0.480, 0.50), timestamp: 0.070)
+    _ = revRec.process(touches: threeFingers(0.465, 0.50), timestamp: 0.085)
+    _ = revRec.process(touches: threeFingers(0.440, 0.50), timestamp: 0.100)
+    if case .ended(let dx, let vx) = revRec.process(touches: [], timestamp: 0.110) {
+        let prog = LayerScrubMath.signedProgress(translationPoints: CGFloat(dx) * 1440 * 0.76, layerCount: 3)
+        let steps = LayerScrubMath.targetStepsOnRelease(progress: prog, velocityPointsPerSec: CGFloat(vx) * 1440 * 0.76, layerCount: 3)
+        check(steps == 0, "Drag right + reversal flick left must cancel to 0; got steps=\(steps) (prog=\(prog), vx=\(vx))")
+    } else {
+        check(false, "Reversal drag must emit .ended")
+    }
+
+    // 6o. Stale .ignoredUntilRelease after an idle gap (dropped lift frame after 4-finger swipe) must not swallow the first 3-finger swipe.
+    var staleIgnoredRec = HorizontalThreeFingerRecognizer()
+    var staleFour = threeFingers(0.500, 0.50)
+    staleFour.append(TouchSample(x: 0.600, y: 0.50, isTouching: true))
+    _ = staleIgnoredRec.process(touches: staleFour, timestamp: 10.000)
+    // No count==0 lift frame arrives; 5 seconds later user performs a 3-finger swipe.
+    let afterIdleTouchDown = staleIgnoredRec.process(touches: threeFingers(0.400, 0.50), timestamp: 15.000)
+    let afterIdleBegan = staleIgnoredRec.process(touches: threeFingers(0.450, 0.50), timestamp: 15.025)
+    check(afterIdleTouchDown == .touchedDown, "First 3-finger swipe after idle gap from stale .ignoredUntilRelease must emit .touchedDown; got \(String(describing: afterIdleTouchDown))")
+    check(afterIdleBegan == .began(direction: .right, normalizedDeltaX: 0), "First 3-finger swipe after idle gap from stale .ignoredUntilRelease must lock .began(.right); got \(String(describing: afterIdleBegan))")
+
+    // 6p. Stale .armed after an idle gap (dropped lift frame at old position) must re-anchor at the new touch position.
+    var staleArmedRec = HorizontalThreeFingerRecognizer()
+    _ = staleArmedRec.process(touches: threeFingers(0.800, 0.20), timestamp: 10.000)
+    // Dropped lift frame; 5 seconds later user swipes right starting at (0.30, 0.70).
+    let rearmedTouchDown = staleArmedRec.process(touches: threeFingers(0.300, 0.70), timestamp: 15.000)
+    let rearmedBegan = staleArmedRec.process(touches: threeFingers(0.350, 0.70), timestamp: 15.025)
+    check(rearmedTouchDown == .touchedDown, "First 3-finger touch after idle gap from stale .armed must re-arm .touchedDown; got \(String(describing: rearmedTouchDown))")
+    check(rearmedBegan == .began(direction: .right, normalizedDeltaX: 0), "Swipe after stale .armed must lock .began(.right) using fresh origin; got \(String(describing: rearmedBegan))")
+
+    // 6q. Stale .tracking after an idle gap (dropped lift frame mid-swipe) must recover on the next 3-finger swipe.
+    var staleTrackRec = HorizontalThreeFingerRecognizer()
+    _ = staleTrackRec.process(touches: threeFingers(0.400, 0.50), timestamp: 10.000)
+    _ = staleTrackRec.process(touches: threeFingers(0.450, 0.50), timestamp: 10.025)
+    check(staleTrackRec.isTracking, "Precondition: recognizer should be tracking")
+    // Dropped lift frame; 5 seconds later user starts a fresh 3-finger left swipe.
+    let recoveredTouchDown = staleTrackRec.process(touches: threeFingers(0.600, 0.50), timestamp: 15.000)
+    let recoveredBegan = staleTrackRec.process(touches: threeFingers(0.550, 0.50), timestamp: 15.025)
+    check(recoveredTouchDown == .touchedDown, "First 3-finger swipe after stale .tracking idle gap must emit .touchedDown; got \(String(describing: recoveredTouchDown))")
+    check(recoveredBegan == .began(direction: .left, normalizedDeltaX: 0), "First 3-finger swipe after stale .tracking idle gap must lock .began(.left); got \(String(describing: recoveredBegan))")
+
+    // 6r. Backward timestamp jump (device clock reset after wake) must reset stale state instead of stalling minHoldDuration.
+    var clockResetRec = HorizontalThreeFingerRecognizer()
+    _ = clockResetRec.process(touches: threeFingers(0.500, 0.50), timestamp: 500.000)
+    let clockTouchDown = clockResetRec.process(touches: threeFingers(0.400, 0.50), timestamp: 1.000)
+    let clockBegan = clockResetRec.process(touches: threeFingers(0.450, 0.50), timestamp: 1.025)
+    check(clockTouchDown == .touchedDown, "Backward timestamp jump must reset stale armed phase and emit .touchedDown; got \(String(describing: clockTouchDown))")
+    check(clockBegan == .began(direction: .right, normalizedDeltaX: 0), "Swipe after timestamp reset must lock .began(.right); got \(String(describing: clockBegan))")
+
+    // 6s. Intentional 0.6s stationary pause mid-scrub while .tracking must stay in .tracking (no spurious reset).
+    var pauseTrackRec = HorizontalThreeFingerRecognizer()
+    _ = pauseTrackRec.process(touches: threeFingers(0.400, 0.50), timestamp: 1.000)
+    _ = pauseTrackRec.process(touches: threeFingers(0.450, 0.50), timestamp: 1.025)
+    let afterPauseChange = pauseTrackRec.process(touches: threeFingers(0.460, 0.50), timestamp: 1.625)
+    if case .changed(let dx, _) = afterPauseChange {
+        check(dx > 0.005, "Stationary 0.6s pause mid-scrub must stay in .tracking and emit .changed; got dx=\(dx)")
+    } else {
+        check(false, "Stationary 0.6s pause mid-scrub must emit .changed, got \(String(describing: afterPauseChange))")
+    }
+
+    // 6t. Hand landing from keyboard with initial ~3.8mm Y slide before curving horizontal must still lock .began.
+    var approachRec = HorizontalThreeFingerRecognizer()
+    var approachEvents: [ThreeFingerSwipeEvent] = []
+    let approachFrames: [(Double, Double, Double)] = [
+        (0.400, 0.500, 0.000),
+        (0.415, 0.522, 0.008),
+        (0.425, 0.538, 0.016),
+        (0.455, 0.542, 0.024),
+        (0.495, 0.544, 0.032),
+        (0.535, 0.544, 0.040),
+    ]
+    for (x, y, t) in approachFrames {
+        if let e = approachRec.process(touches: threeFingers(x, y), timestamp: t) { approachEvents.append(e) }
+    }
+    if let e = approachRec.process(touches: [], timestamp: 0.048) { approachEvents.append(e) }
+    check(approachEvents.contains(where: { if case .began(.right, _) = $0 { return true }; return false }), "Curved hand-approach arc from keyboard must lock .began(.right); got \(approachEvents)")
+
+    // 6u. Transitioning 4 fingers -> 2-finger scrolling (>120ms) -> 3-finger swipe must arm cleanly without lifting to 0.
+    var scrollAfterFourRec = HorizontalThreeFingerRecognizer()
+    var fourBeforeScroll = threeFingers(0.500, 0.50)
+    fourBeforeScroll.append(TouchSample(x: 0.600, y: 0.50, isTouching: true))
+    _ = scrollAfterFourRec.process(touches: fourBeforeScroll, timestamp: 1.000)
+    for i in 1...10 {
+        _ = scrollAfterFourRec.process(touches: Array(fourBeforeScroll.prefix(2)), timestamp: 1.000 + Double(i) * 0.020)
+    }
+    let afterScrollTouchDown = scrollAfterFourRec.process(touches: threeFingers(0.450, 0.50), timestamp: 1.220)
+    let afterScrollBegan = scrollAfterFourRec.process(touches: threeFingers(0.500, 0.50), timestamp: 1.245)
+    check(afterScrollTouchDown == .touchedDown, "3-finger swipe after 4->2-finger scroll must emit .touchedDown; got \(String(describing: afterScrollTouchDown))")
+    check(afterScrollBegan == .began(direction: .right, normalizedDeltaX: 0), "3-finger swipe after 4->2-finger scroll must lock .began(.right); got \(String(describing: afterScrollBegan))")
+
+    // 6v. Dropped lift frame while .tracking followed 0.6s later by 1-finger movement cancels cleanly instead of committing .ended.
+    var droppedLiftRec = HorizontalThreeFingerRecognizer()
+    _ = droppedLiftRec.process(touches: threeFingers(0.400, 0.50), timestamp: 1.000)
+    _ = droppedLiftRec.process(touches: threeFingers(0.460, 0.50), timestamp: 1.025)
+    let staleOneFinger = droppedLiftRec.process(touches: [TouchSample(x: 0.20, y: 0.20, isTouching: true)], timestamp: 1.650)
+    check(staleOneFinger == .cancelled, "1-finger touch after idle gap from dropped lift must cancel stale tracking; got \(String(describing: staleOneFinger))")
+
+    // 6z. Fast drag right followed by a short sharp reversal flick left must return negative reversal velocity (not EMA-lagged forward velocity).
+    var sharpRevRec = HorizontalThreeFingerRecognizer()
+    _ = sharpRevRec.process(touches: threeFingers(0.200, 0.50), timestamp: 0.000)
+    _ = sharpRevRec.process(touches: threeFingers(0.260, 0.50), timestamp: 0.020)
+    _ = sharpRevRec.process(touches: threeFingers(0.380, 0.50), timestamp: 0.040)
+    _ = sharpRevRec.process(touches: threeFingers(0.500, 0.50), timestamp: 0.060)
+    _ = sharpRevRec.process(touches: threeFingers(0.490, 0.50), timestamp: 0.070)
+    _ = sharpRevRec.process(touches: threeFingers(0.478, 0.50), timestamp: 0.080)
+    if case .ended(_, let vx) = sharpRevRec.process(touches: [], timestamp: 0.088) {
+        check(vx < -0.3, "Fast forward drag + short reversal flick must report negative reversal velocity; got vx=\(vx)")
+    } else {
+        check(false, "Fast forward drag + short reversal flick must emit .ended")
+    }
+
+    // 6aa. 4-finger swipe up/down (Mission Control) with dropped count==0 lift frame followed 150ms later by 3-finger swipe must trigger on try 1.
+    var mcDropRec = HorizontalThreeFingerRecognizer()
+    var fourMC = threeFingers(0.500, 0.50)
+    fourMC.append(TouchSample(x: 0.600, y: 0.50, isTouching: true))
+    _ = mcDropRec.process(touches: fourMC, timestamp: 10.000)
+    _ = mcDropRec.process(touches: fourMC, timestamp: 10.040)
+    // Lift frame dropped by WindowServer/HID; 150ms later user swipes 3 fingers right.
+    let mcRetryDown = mcDropRec.process(touches: threeFingers(0.400, 0.50), timestamp: 10.190)
+    let mcRetryBegan = mcDropRec.process(touches: threeFingers(0.460, 0.50), timestamp: 10.220)
+    check(mcRetryDown == .touchedDown, "3-finger swipe 150ms after 4-finger gesture with dropped lift must arm .touchedDown on try 1; got \(String(describing: mcRetryDown))")
+    check(mcRetryBegan == .began(direction: .right, normalizedDeltaX: 0), "3-finger swipe 150ms after 4-finger gesture must lock .began(.right) on try 1; got \(String(describing: mcRetryBegan))")
+
     // 7. MultitouchSupport ABI stride check.
     check(MemoryLayout<MTTouch>.stride == 96, "MTTouch stride must match macOS MultitouchSupport ABI (96 bytes)")
 }
@@ -491,6 +683,95 @@ private func testWindowRaiserZOrderCheck() {
         !WindowRaiser.isWindow(99, aboveAllOf: [10], inOrder: order),
         "Missing window ID must not pass above-all check"
     )
+}
+
+private func testOriginAdjacentReordering() {
+    let layers4 = WindowLayerEngine.partitionIntoLayers([
+        win(1, "A", 0, 0, 500, 500),
+        win(2, "B", 100, 0, 500, 500),
+        win(3, "C", 200, 0, 500, 500),
+        win(4, "D", 300, 0, 500, 500),
+    ])
+    let layers5 = WindowLayerEngine.partitionIntoLayers([
+        win(1, "A", 0, 0, 500, 500),
+        win(2, "B", 100, 0, 500, 500),
+        win(3, "C", 200, 0, 500, 500),
+        win(4, "D", 300, 0, 500, 500),
+        win(5, "E", 400, 0, 500, 500),
+    ])
+
+    // 1. Single-step swipes stay pure rotations (origin is already adjacent in the opposite direction).
+    let right1 = WindowLayerEngine.rotatedWithOriginAdjacent(layers4, by: 1, originWindowIDs: [1])
+    let left1 = WindowLayerEngine.rotatedWithOriginAdjacent(layers4, by: -1, originWindowIDs: [1])
+    check(right1.map(\.windowIDs) == [[2], [3], [4], [1]], "1-step right keeps pure rotation [B, C, D, A]")
+    check(left1.map(\.windowIDs) == [[4], [1], [2], [3]], "1-step left keeps pure rotation [D, A, B, C]")
+
+    // 2. Continuous 2-step scrub right from A to C places A directly underneath C at slot 1.
+    let scrubRight2 = WindowLayerEngine.rotatedWithOriginAdjacent(layers4, by: 2, originWindowIDs: [1])
+    check(scrubRight2.map(\.windowIDs) == [[3], [1], [4], [2]], "2-step scrub right A->C must yield [C, A, D, B]; got \(scrubRight2.map(\.windowIDs))")
+    check(WindowLayerEngine.rotated(scrubRight2, by: 1).map(\.windowIDs).first == [1], "1 swipe right from C must reveal A right underneath it")
+
+    // 3. Continuous 2-step scrub left from A to C also places A directly underneath C at slot 1.
+    let scrubLeft2 = WindowLayerEngine.rotatedWithOriginAdjacent(layers4, by: -2, originWindowIDs: [1])
+    check(scrubLeft2.map(\.windowIDs) == [[3], [1], [4], [2]], "2-step scrub left A->C must yield [C, A, D, B]; got \(scrubLeft2.map(\.windowIDs))")
+    check(WindowLayerEngine.rotated(scrubLeft2, by: 1).map(\.windowIDs).first == [1], "1 swipe right from C must jump straight back to A")
+    check(WindowLayerEngine.rotated(scrubLeft2, by: -1).map(\.windowIDs).first == [2], "1 swipe left from C must still advance to B")
+
+    // 4. Rapid consecutive flicks right across 5 layers (A -> B -> C -> D within 0.9s burst) keep A right behind each target without bouncing back to A.
+    var burst = SwipeBurstTracker(burstWindow: 0.9)
+    var stack = layers5
+    let p1 = burst.prepareSwipe(for: stack, direction: .right, now: 10.0)
+    stack = WindowLayerEngine.rotatedWithOriginAdjacent(p1.layers, by: 1, originWindowIDs: p1.originWindowIDs)
+    burst.recordCommit(landedFrontWindowIDs: stack[0].windowIDs, now: 10.2)
+    check(stack.map(\.windowIDs) == [[2], [3], [4], [5], [1]], "Rapid flick 1 right: [B, C, D, E, A]")
+
+    let p2 = burst.prepareSwipe(for: stack, direction: .right, now: 10.6)
+    check(p2.originWindowIDs == [1], "Burst within 0.9s must remember origin A")
+    stack = WindowLayerEngine.rotatedWithOriginAdjacent(p2.layers, by: 1, originWindowIDs: p2.originWindowIDs)
+    burst.recordCommit(landedFrontWindowIDs: stack[0].windowIDs, now: 10.8)
+    check(stack.map(\.windowIDs) == [[3], [1], [4], [5], [2]], "Rapid flick 2 right: [C, A, D, E, B] (A placed directly behind C at slot 1)")
+
+    let p3 = burst.prepareSwipe(for: stack, direction: .right, now: 11.2)
+    check(p3.originWindowIDs == [1], "Burst must still remember origin A on flick 3")
+    stack = WindowLayerEngine.rotatedWithOriginAdjacent(p3.layers, by: 1, originWindowIDs: p3.originWindowIDs)
+    burst.recordCommit(landedFrontWindowIDs: stack[0].windowIDs, now: 11.4)
+    check(stack.map(\.windowIDs) == [[4], [1], [5], [2], [3]], "Rapid flick 3 right skips tucked A to reach D and keeps A directly behind D: [D, A, E, B, C]; got \(stack.map(\.windowIDs))")
+
+    // 5. After pausing past burstWindow (>0.9s), swiping right 1 goes straight to A (sitting right behind D at slot 1).
+    let pAfterPause = burst.prepareSwipe(for: stack, direction: .right, now: 13.0)
+    check(pAfterPause.originWindowIDs == [4], "After pausing >0.9s, burst must reset to current front layer D")
+    let afterPauseStack = WindowLayerEngine.rotatedWithOriginAdjacent(pAfterPause.layers, by: 1, originWindowIDs: pAfterPause.originWindowIDs)
+    check(afterPauseStack[0].windowIDs == [1], "After pausing on D, 1 swipe right must land straight on A right underneath D; got \(afterPauseStack.map(\.windowIDs))")
+
+    // 6. Returning to origin resets burst cleanly; full N-step wrap keeps original order.
+    let fullWrap = WindowLayerEngine.rotatedWithOriginAdjacent(layers4, by: 4, originWindowIDs: [1])
+    check(fullWrap.map(\.windowIDs) == [[1], [2], [3], [4]], "Full wrap back to origin must keep stack intact")
+    var returnBurst = SwipeBurstTracker(burstWindow: 0.9)
+    _ = returnBurst.prepareSwipe(for: layers4, direction: .right, now: 20.0)
+    returnBurst.recordCommit(landedFrontWindowIDs: [2], now: 20.2)
+    check(returnBurst.originWindowIDs == [1], "Moving away from A must keep A as origin")
+    returnBurst.recordCommit(landedFrontWindowIDs: [1], now: 20.5)
+    check(returnBurst.originWindowIDs == nil, "Returning to origin A must reset burst")
+
+    // 7. Smooth slot-1 promotion dissolve math across right settle, retarget, and left pull-in gating.
+    let rightStart = LayerScrubMath.originPromoteOpacity(progress: 1.5, startProgress: 1.5, targetProgress: 2.0, rawT: 0.0)
+    let rightMid = LayerScrubMath.originPromoteOpacity(progress: 1.75, startProgress: 1.5, targetProgress: 2.0, rawT: 0.5)
+    let rightEnd = LayerScrubMath.originPromoteOpacity(progress: 2.0, startProgress: 1.5, targetProgress: 2.0, rawT: 1.0)
+    check(rightStart == 0.0 && abs(rightMid - 0.5) < 0.01 && rightEnd == 1.0, "Right settle promote opacity must ease 0 -> 0.5 -> 1; got (\(rightStart), \(rightMid), \(rightEnd))")
+
+    let retargetStart = LayerScrubMath.originPromoteOpacity(progress: 1.2, startProgress: 1.2, targetProgress: 2.0, rawT: 0.0, startOpacity: 0.6)
+    let retargetMid = LayerScrubMath.originPromoteOpacity(progress: 1.6, startProgress: 1.2, targetProgress: 2.0, rawT: 0.5, startOpacity: 0.6)
+    check(abs(retargetStart - 0.6) < 0.001 && abs(retargetMid - 0.8) < 0.01, "Retarget must resume from existing promote opacity without flashing to 0")
+
+    let leftBeforeCross = LayerScrubMath.originPromoteOpacity(progress: -0.30, startProgress: 0.0, targetProgress: -1.0, rawT: 0.30)
+    let leftAtCross = LayerScrubMath.originPromoteOpacity(progress: -0.45, startProgress: 0.0, targetProgress: -1.0, rawT: 0.45)
+    let leftPastCross = LayerScrubMath.originPromoteOpacity(progress: -0.725, startProgress: 0.0, targetProgress: -1.0, rawT: 0.725)
+    let leftEnd = LayerScrubMath.originPromoteOpacity(progress: -1.0, startProgress: 0.0, targetProgress: -1.0, rawT: 1.0)
+    check(leftBeforeCross == 0.0 && leftAtCross < 0.0001 && abs(leftPastCross - 0.5) < 0.01 && leftEnd == 1.0,
+          "Left settle starting before pull-in swap point must stay 0 until crossing -0.45 then ease to 1; got (\(leftBeforeCross), \(leftAtCross), \(leftPastCross), \(leftEnd))")
+
+    let leftAlreadyPast = LayerScrubMath.originPromoteOpacity(progress: -1.8, startProgress: -1.6, targetProgress: -2.0, rawT: 0.5)
+    check(abs(leftAlreadyPast - 0.5) < 0.01, "Left settle already past pull-in swap point must ease across rawT; got \(leftAlreadyPast)")
 }
 
 private func testQuitAndDeleteParsing() {
